@@ -1,0 +1,1191 @@
+// Backup Manager page: a front end over data/ (see docs/DESIGN.md). Tabs: Drives, Health.
+
+const BRIDGE = window.webkit?.messageHandlers?.api;
+async function api(method, path, body) {
+  if (!BRIDGE) throw new Error("Open this page in the Backup Manager app.");
+  return JSON.parse(await BRIDGE.postMessage({ method, path, body: body ? JSON.stringify(body) : null }));
+}
+
+let UPDATE = null;   // checked once per launch: { current, latest, newer, url, notes }
+let D = null, GIT = null, CONTENT = [], FOLDERS = [], ERR = "", BUSY = "", POLL = null;
+let VIEW = {};
+let SUPER_FILTER = "all";
+let ARRANGE = false, MOVING = null;
+const EXPANDED = new Set();
+let PENDING = [];
+let SUPER_SORT = { key: "name", dir: 1 };   // Super drive column sort; by name unless another column is clicked
+const SORT_KEYS = {
+  name: x => (x.name || "").toLowerCase(), files: x => x.files ?? 0, bytes: x => x.bytes ?? x.size ?? 0,
+  one: x => x.bucket_files ? x.bucket_files[0] : (x.copies <= 1 ? 1 : 0), two: x => x.bucket_files ? x.bucket_files[1] : (x.copies === 2 ? 1 : 0),
+  three: x => x.bucket_files ? x.bucket_files[2] : (x.copies >= 3 ? 1 : 0), volumes: x => typeof x.volumes === "number" ? x.volumes : (x.holders || []).length,
+  newest: x => x.newest ?? x.mtime ?? 0,
+};
+/// Sort rows by the chosen column; names in natural order (2 before 10) also break ties. Unsorted stays last.
+function sortRows(list) {
+  const byName = (a, b) => (a.name || "").localeCompare(b.name || "", undefined, { numeric: true, sensitivity: "base" });
+  const k = SORT_KEYS[SUPER_SORT.key], d = SUPER_SORT.dir, last = x => x.name === "Unsorted" && x.source == null ? 1 : 0;
+  return list.slice().sort((a, b) => {
+    if (last(a) !== last(b)) return last(a) - last(b);
+    if (SUPER_SORT.key === "name") return byName(a, b) * d;
+    const x = k(a), y = k(b); return (x < y ? -1 : x > y ? 1 : 0) * d || byName(a, b);
+  });
+}   // Arrange: layout changes waiting to be applied together [{op, text, path, target}]
+
+/// Queue a layout change (applied with "Apply changes").
+function queue(op, text, path, target) { PENDING.push({ op, text, path, target }); MOVING = null; render(); }
+
+/// Apply layout changes, then refresh only the Super drive (not drives, scans, health).
+async function applyLayout(ops) {
+  BUSY = `Applying ${ops.length} change${ops.length === 1 ? "" : "s"}`; render();
+  try { await api("POST", "/api/layout", ops.length === 1 ? ops[0] : { op: "batch", ops }); ERR = ""; PENDING = []; }
+  catch (e) { ERR = e.message; }
+  BUSY = "";
+  for (const k of Object.keys(VIEW)) if (/^(super|supersearch|layout)/.test(k)) delete VIEW[k];
+  render();
+}
+const describeTarget = t => t ? t : "top level";
+/// The layout change that puts a folder item at `target` (every drive folder feeding it, when several).
+function placeOp(it, target, merge) {
+  const srcs = it.sources && it.sources.length > 1 ? it.sources : [[it.source, it.volume || ""]];
+  const ops = srcs.map(([source, volume]) => ({ op: "place", source, volume, target, merge }));
+  return ops.length === 1 ? ops[0] : { op: "batch", ops };
+}
+const placeText = (it, target, merge) => `${it.source === "" ? "Loose files" : it.path.replace(/^Unsorted\//, "")}${it.sources?.length > 1 ? ` (${it.sources.length} drive folders: ${it.sources.map(x => x[0]).join(", ")})` : ""} → ${describeTarget(target)}${merge ? " (merged)" : ""}`;   // Super drive folders opened in place (▾)   // Super drive: arrange mode; the folder whose "Move to…" picker is open   // Super drive: all | 1 | 2 | 3+ copies   // route data fetched on demand (folders, search, history): key → data | "loading" | {error}
+
+// ---------- formatting ----------
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const bytes = b => { if (b == null) return "–"; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (b >= 1000 && i < 4) { b /= 1000; i++; } return (i ? b.toFixed(b < 10 ? 2 : b < 100 ? 1 : 0) : b) + " " + u[i]; };
+const when = iso => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "–";
+const day = iso => iso ? new Date(iso).toLocaleDateString(undefined, { dateStyle: "medium" }) : "–";
+const kind = d => d.solid_state === true || d.medium_type === "Solid State" ? "SSD" : d.solid_state === false || d.medium_type === "Rotational" ? "HDD" : "–";
+const last = a => a[a.length - 1];
+const pct = (u, t) => t ? Math.round(u / t * 100) : 0;
+const DAY = 864e5;
+const daysSince = iso => iso ? Math.floor((Date.now() - new Date(iso)) / DAY) : null;
+const years = d => d / 365.25;
+const num = (n, d = 0) => n == null ? "–" : Number(n).toLocaleString(undefined, { maximumFractionDigits: d });
+const median = a => { const s = a.slice().sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : null; };
+const msPerOp = io => io && io.read_ops > 0 && io.read_time_ns != null ? io.read_time_ns / io.read_ops / 1e6 : null;
+const speedAvg = c => c.speed ? c.speed.zones.reduce((a, z) => a + z.mbps, 0) / c.speed.zones.length : null;
+const dur = s => { if (s == null || !isFinite(s)) return "–"; s = Math.max(0, Math.round(s)); if (s < 60) return s + " s"; const m = Math.round(s / 60); if (m < 60) return m + " min"; const h = Math.floor(m / 60); return h + " h" + (m % 60 ? " " + (m % 60) + " min" : ""); };
+const pill = (cls, text) => `<span class="pill ${cls}">${esc(text)}</span>`;
+
+// ---------- verdict ----------
+// All rules in one place. Levels: bad (At risk), warn (Watch), info (shown, does not change the verdict).
+const RULES = {
+  latencyFactor: 2,        // read time per operation vs the drive's own median of earlier readings
+  speedDrop: 0.8,          // speed test below 80 % of the drive's first test
+  randomRise: 1.5,         // random access 50 % slower than the first test
+  hddAgeWatch: 5, hddAgeInfo: 3,  // years since purchase
+  powerOnWatch: 40000,     // SMART hours
+  notReadDays: 365,        // not powered / read for a year (HDD lubrication, SSD charge retention)
+  fsckDays: 365, surfaceDays: 730,
+  symptomDays: 365, tempWatch: 50,
+};
+
+function verdict(v) {
+  const out = [], add = (level, text, group) => out.push({ level, text, group });
+  const d = v.disk, r = last(v.readings), checks = v.checks;
+  if (!r) return { level: "unknown", reasons: [{ level: "info", text: "Never read" }] };
+  const io = r.io || {}, sm = r.smart;
+
+  // A. at the last reading
+  const errs = (io.read_errors || 0) + (io.write_errors || 0), retries = (io.read_retries || 0) + (io.write_retries || 0);
+  if (/fail/i.test(r.smart_status || "") || sm?.passed === false) add("bad", "SMART reports the drive as failing", "C");
+  if (errs) add("bad", `${errs} I/O error${errs > 1 ? "s" : ""} since connected (last reading)`, "A");
+  if (retries) add("warn", `${retries} I/O retr${retries > 1 ? "ies" : "y"} since connected (last reading)`, "A");
+  if (r.log?.count) add("warn", `${r.log.count} disk error message${r.log.count > 1 ? "s" : ""} in the macOS log`, "A");
+  if (r.connection?.below_capability) add("warn", "Connected below the enclosure's USB speed (cable, port or hub)", "A");
+  else if (r.connection?.hubs) add("info", `Connected through ${r.connection.hubs} hub${r.connection.hubs > 1 ? "s" : ""}`, "A");
+  for (const c of r.changes || []) add(/^Size/.test(c) ? "bad" : /not mounted/.test(c) ? "info" : "warn", c, "A");
+  const nr = daysSince(r.read_at);
+  if (nr > RULES.notReadDays) add("warn", `Not powered on (read) for ${nr} days`, "D");
+
+  // C. SMART details
+  if (sm?.available) {
+    if (sm.reallocated_sectors > 0) add("bad", `${sm.reallocated_sectors} reallocated sectors`, "C");
+    if (sm.pending_sectors > 0) add("bad", `${sm.pending_sectors} sectors pending reallocation`, "C");
+    if (sm.uncorrectable_sectors > 0) add("bad", `${sm.uncorrectable_sectors} uncorrectable sectors`, "C");
+    if (sm.media_errors > 0) add("bad", `${sm.media_errors} media errors`, "C");
+    if (sm.percent_used >= 90) add("bad", `SSD wear ${sm.percent_used} %`, "C");
+    if (sm.available_spare_percent != null && sm.available_spare_percent <= 10) add("bad", `SSD spare ${sm.available_spare_percent} %`, "C");
+    if (sm.crc_errors > 0) add("warn", `${sm.crc_errors} interface (CRC) errors: cable or enclosure`, "C");
+    if (sm.temperature_c >= RULES.tempWatch) add("warn", `Temperature ${sm.temperature_c} °C`, "C");
+    if (sm.power_on_hours >= RULES.powerOnWatch) add("warn", `${num(sm.power_on_hours)} power-on hours`, "C");
+  }
+
+  // B. checks you started
+  const latest = t => last(checks.filter(c => c.type === t));
+  for (const vol of v.volumes) {
+    const f = last(checks.filter(c => c.type === "fsck" && c.volume_uuid === vol.uuid));
+    if (f?.status === "problems") add("bad", `Filesystem check found problems on ${vol.name}`, "B");
+    else if (!f) add("info", `${vol.name}: filesystem never checked`, "B");
+    else if (daysSince(f.finished_at) > RULES.fsckDays) add("info", `${vol.name}: filesystem last checked ${daysSince(f.finished_at)} days ago`, "B");
+  }
+  const sf = latest("surface");
+  if (sf?.surface?.unreadable?.length) add("bad", `Surface read found ${sf.surface.unreadable.length} unreadable MiB`, "B");
+  if (sf?.status === "failed") add("bad", `Surface read stopped: ${sf.surface?.message || sf.summary}`, "B");
+  if (/read error/.test(sf?.surface?.message || "")) add("warn", `The drive stopped responding after a read error during the surface read (${day(sf.finished_at)})`, "B");
+  if (sf?.surface?.slow?.length > 10) add("warn", `Surface read found ${sf.surface.slow.length} slow spots`, "B");
+  for (const vol of v.volumes) {
+    const ck = last(checks.filter(c => c.type === "checksum" && c.volume_uuid === vol.uuid && c.checksum));
+    if (ck?.checksum?.mismatch_count) add("bad", `${vol.name}: ${num(ck.checksum.mismatch_count)} files changed content without a new date (checksums)`, "B");
+    if (ck?.checksum?.unreadable_count) add("bad", `${vol.name}: ${num(ck.checksum.unreadable_count)} files unreadable (checksums)`, "B");
+    if (/read error/.test(ck?.checksum?.message || "")) add("warn", `${vol.name}: the drive stopped responding after a read error during checksums (${day(ck.finished_at)}); resume to see if it happens again`, "B");
+    const done = last(checks.filter(c => c.type === "checksum" && c.volume_uuid === vol.uuid && ["ok", "problems"].includes(c.status)));
+    if (!done) add("info", `${vol.name}: no complete checksum run yet`, "B");
+    else if (daysSince(done.finished_at) > 365) add("info", `${vol.name}: checksums last verified ${daysSince(done.finished_at)} days ago`, "B");
+  }
+  const fullSurface = last(checks.filter(c => c.type === "surface" && c.status === "complete"));
+  if (!fullSurface) add("info", "No complete surface read yet", "B");
+  else if (daysSince(fullSurface.finished_at) > RULES.surfaceDays) add("info", `Last complete surface read ${daysSince(fullSurface.finished_at)} days ago`, "B");
+  const speeds = checks.filter(c => c.type === "speed" && c.status === "ok");
+  if (speeds.length >= 2) {
+    const a = speeds[0], b = last(speeds);
+    if (speedAvg(b) < speedAvg(a) * RULES.speedDrop) add("warn", `Read speed down ${Math.round((1 - speedAvg(b) / speedAvg(a)) * 100)} % since the first test`, "D");
+    if (b.speed.random_ms_avg > a.speed.random_ms_avg * RULES.randomRise) add("warn", `Random access ${Math.round((b.speed.random_ms_avg / a.speed.random_ms_avg - 1) * 100)} % slower than the first test`, "D");
+  }
+
+  // D. history
+  const lat = v.readings.filter(x => x.io?.read_ops > 1000).map(x => msPerOp(x.io)).filter(x => x != null);
+  if (lat.length >= 4 && msPerOp(io) != null && io.read_ops > 1000) {
+    const m = median(lat.slice(0, -1));
+    if (m && msPerOp(io) > m * RULES.latencyFactor) add("warn", `Reads ${(msPerOp(io) / m).toFixed(1)}× slower than usual (${msPerOp(io).toFixed(1)} ms vs ${m.toFixed(1)} ms per read)`, "D");
+  }
+  const prevErr = v.readings.slice(0, -1).filter(x => (x.io?.read_errors || 0) + (x.io?.write_errors || 0) > 0).length;
+  if (prevErr >= 2) add("warn", `I/O errors seen in ${prevErr} earlier readings`, "D");
+  if (d.purchase_date) {
+    const y = years(daysSince(d.purchase_date));
+    if (kind(d) !== "SSD" && y >= RULES.hddAgeWatch) add("warn", `${y.toFixed(1)} years old: plan a replacement`, "D");
+    else if (y >= RULES.hddAgeInfo) add("info", `${y.toFixed(1)} years old`, "D");
+  } else add("info", "Purchase date unknown (age)", "D");
+  const recent = (d.symptoms || []).filter(s => daysSince(s.date) <= RULES.symptomDays);
+  if (recent.length) add("warn", `You noted: ${recent.map(s => s.text).join("; ")}`, "D");
+  for (const o of siblings(v)) add("info", `Same ${o.why} as ${o.label}: copies on these may fail together`, "D");
+
+  const level = out.some(x => x.level === "bad") ? "bad" : out.some(x => x.level === "warn") ? "warn" : "ok";
+  const order = { bad: 0, warn: 1, info: 2 };
+  return { level, reasons: out.sort((a, b) => order[a.level] - order[b.level]) };
+}
+const VERDICT = { bad: ["bad", "At risk"], warn: ["warn", "Watch"], ok: ["ok", "Healthy"], unknown: ["", "Not read"] };
+const verdictPill = vd => pill(...VERDICT[vd.level]);
+
+/// Other drives of the same model (or same enclosure product when the model is hidden), bought within 90 days of each other.
+function siblings(v) {
+  const key = x => x.disk.model ? ["model " + x.disk.model, x.disk.model] : x.disk.enclosure?.product ? ["enclosure " + [x.disk.enclosure.vendor, x.disk.enclosure.product].filter(Boolean).join(" "), x.disk.enclosure.product] : null;
+  const k = key(v); if (!k) return [];
+  return D.disks.filter(o => o !== v && key(o)?.[1] === k[1] && (!v.disk.purchase_date || !o.disk.purchase_date ||
+    Math.abs(new Date(v.disk.purchase_date) - new Date(o.disk.purchase_date)) <= 90 * DAY)).map(o => ({ label: o.disk.label, why: k[0] }));
+}
+
+// ---------- loading and actions ----------
+async function load() {
+  try { [D, GIT, CONTENT, FOLDERS] = await Promise.all([api("GET", "/api/drives"), api("GET", "/api/git").catch(() => null), api("GET", "/api/content").catch(() => []), api("GET", "/api/folders").catch(() => [])]); ERR = D.last_error || ""; VIEW = {}; }
+  catch (e) { ERR = e.message; }
+  clearTimeout(POLL);
+  if (D?.jobs?.length) POLL = setTimeout(load, 2000);   // follow running checks
+  else if (D?.not_responding?.length) POLL = setTimeout(load, 30000);   // clear the notice once it no longer holds
+  render();
+}
+window.onDrivesChanged = load;
+// Check for a newer release once at launch (git tags on the repository), quietly.
+api("GET", "/api/update").then(u => { UPDATE = u; render(); }).catch(() => {});
+window.addEventListener("hashchange", render);
+
+async function act(label, fn) {
+  BUSY = label; render();
+  try { await fn(); ERR = ""; } catch (e) { ERR = e.message; }
+  BUSY = ""; await load();
+}
+
+const ACTIONS = {
+  read: b => act(b.device ? "Reading " + b.device : "Reading all", () => api("POST", "/api/read", b.device ? { device: b.device } : {})),
+  sync: () => act("Syncing", () => api("POST", "/api/sync")),
+  fsck: b => act("Starting filesystem check", () => api("POST", `/api/disks/${encodeURIComponent(b.id)}/fsck`, { volume: b.volume })),
+  speed: b => act("Speed test: enter your password in the macOS dialog", () => api("POST", `/api/disks/${encodeURIComponent(b.id)}/speed`)),
+  surface: b => {
+    if (b.op === "start" && !confirm("Start a full surface read?\n\nEvery byte of the disk is read once (about 3 hours per TB on a USB hard drive). It only reads. You can pause and resume it; quitting the app pauses it. Keep the drive connected and do not eject it meanwhile. macOS asks for your password."))
+      return;
+    act(b.op === "pause" ? "Pausing" : "Surface read: enter your password in the macOS dialog", () => api("POST", `/api/disks/${encodeURIComponent(b.id)}/surface`, { action: b.op }));
+  },
+  forget: b => { if (confirm(`Forget ${b.label}?\n\nIts record, readings and checks are removed from the data (they stay in git history).`)) act("Forgetting", () => api("DELETE", `/api/disks/${encodeURIComponent(b.id)}`).then(() => location.hash = "#/")); },
+  scan: b => act("Starting scan", () => api("POST", `/api/volumes/${b.uuid}/scan`)),
+  scanStop: b => act("Stopping", () => api("POST", `/api/volumes/${b.uuid}/stop`)),
+  syncJob: async b => {
+    // No full reload afterwards: opening a job changes nothing here.
+    BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
+    try { await api("POST", b.url, { kind: b.kind, reveal: !!b.reveal }); ERR = ""; } catch (e) { ERR = e.message; }
+    BUSY = ""; render();
+  },
+  backupDel: b => { if (confirm(`Remove the backup "${b.name}"?\n\nOnly the pairing is removed; volumes and their content stay.`)) act("Removing", () => api("DELETE", `/api/backups/${b.id}`)); },
+  backupSuggest: b => act("Creating backup", () => api("POST", "/api/backups", { name: b.name, primary: b.primary, copies: [b.copy] })),
+  superFilter: b => { SUPER_FILTER = b.copies; render(); },
+  superSort: b => {
+    // First click: sensible direction (names A→Z, numbers biggest first); second: reverse; third: back to names.
+    if (SUPER_SORT.key !== b.key) SUPER_SORT = { key: b.key, dir: b.key === "name" ? 1 : -1 };
+    else if (SUPER_SORT.dir === (b.key === "name" ? 1 : -1)) SUPER_SORT.dir *= -1;
+    else SUPER_SORT = { key: "name", dir: 1 };
+    render();
+  },
+  arrange: () => {
+    if (ARRANGE && PENDING.length) {
+      if (confirm(`Apply ${PENDING.length} pending change${PENDING.length === 1 ? "" : "s"}?\n\nOK applies them; Cancel keeps arranging.`)) { ARRANGE = false; applyLayout(PENDING.map(p => p.op)); }
+      return;
+    }
+    ARRANGE = !ARRANGE; MOVING = null; if (ARRANGE) EXPANDED.add("Unsorted"); render();
+  },
+  expand: b => { EXPANDED.has(b.path) ? EXPANDED.delete(b.path) : EXPANDED.add(b.path); render(); },
+  moveOpen: b => { MOVING = MOVING === b.key ? null : b.key; render(); },
+  layout: b => { const op = JSON.parse(b.op); queue(op, b.text || "Remove placement", b.path || "", null); },
+  layoutDel: b => queue({ op: "rmdir", path: b.path }, `Delete folder ${b.path} (its placements back to Unsorted)`, b.path, null),
+  // Map an unplaced folder (or loose files) to the same place it has on the drive.
+  mapHere: b => {
+    const it = JSON.parse(b.item);
+    if (it.source === "") return queue({ op: "place", source: "", volume: it.volume, target: "", merge: true }, "Loose files → top level, as on the drive", it.path, "");
+    const parent = it.source.includes("/") ? it.source.slice(0, it.source.lastIndexOf("/")) : "";
+    queue(placeOp(it, parent, false), `${it.source} → same place as on the drive`, it.path, parent);
+  },
+  layoutClear: b => {
+    const all = b.scope === "all";
+    if (!confirm(all ? "Reset the Super drive layout?\n\nAll mappings AND all your folders are removed; everything shows as on the drives again. Git keeps the old layout."
+                     : "Remove all mappings?\n\nEvery placed folder goes back to Unsorted; folders created only for them go too, folders you made stay. Git keeps the old layout.")) return;
+    PENDING = []; applyLayout([{ op: "clear", scope: all ? "all" : "mappings" }]);
+  },
+  pendingApply: () => applyLayout(PENDING.map(p => p.op)),
+  pendingDiscard: () => { PENDING = []; render(); },
+  pendingDrop: b => { PENDING.splice(+b.index, 1); render(); },
+  folderAdd: () => act("Choose folders in the macOS dialog", () => api("POST", "/api/folders/add")),
+  folderRemove: b => { if (confirm(`Remove ${b.name} from the list?\n\nOnly the entry and its recorded file list are removed (git keeps the history). The folder on your Mac is not touched.`)) act("Removing", () => api("DELETE", `/api/folders/${b.id}`).then(() => location.hash = "#/folders")); },
+  openUrl: b => api("POST", "/api/open", { url: b.url }).catch(e => { ERR = e.message; render(); }),
+  checksum: b => act(b.op === "pause" ? "Pausing" : "Starting checksums", () => api("POST", `/api/volumes/${b.uuid}/checksum`, { action: b.op })),
+  symptomDel: b => act("Removing", () => api("DELETE", `/api/disks/${encodeURIComponent(b.id)}/symptoms/${b.index}`)),
+};
+document.addEventListener("click", e => {
+  const el = e.target.closest("[data-act]");
+  if (el && !el.disabled) { e.preventDefault(); ACTIONS[el.dataset.act](el.dataset); return; }
+  const row = e.target.closest("tr[data-href]");
+  if (row) location.hash = row.dataset.href;
+});
+// Super drive arrange mode: drag a folder row onto another folder (or a breadcrumb).
+document.addEventListener("dragstart", e => { const r = e.target.closest?.("[data-drag]"); if (r) e.dataTransfer.setData("text/plain", r.dataset.drag); });
+document.addEventListener("dragover", e => { const t = e.target.closest?.("[data-drop]"); if (t) { e.preventDefault(); t.style.outline = "2px solid var(--accent)"; } });
+document.addEventListener("dragleave", e => { const t = e.target.closest?.("[data-drop]"); if (t) t.style.outline = ""; });
+document.addEventListener("drop", e => {
+  const t = e.target.closest?.("[data-drop]"); if (!t) return;
+  e.preventDefault(); t.style.outline = "";
+  let it; try { it = JSON.parse(e.dataTransfer.getData("text/plain")); } catch { return; }
+  if (t.dataset.drop === "#unsorted") {
+    if (it.placementId) queue({ op: "unplace", id: it.placementId }, `${it.path} back to Unsorted`, it.path, null);
+    else { ERR = it.kind === "user" ? "Your own folders are deleted with Delete, not moved to Unsorted." : "This folder is not placed on its own: remove the placement of the folder it came with (All placements)."; render(); }
+    return;
+  }
+  const to = t.dataset.drop === "/" ? "" : t.dataset.drop;
+  if (it.path === to) return;
+  if (it.kind === "user") queue({ op: "move", path: it.path, to }, `Move ${it.path} → ${describeTarget(to)}`, it.path, to);
+  // Hold Option (⌥) while dropping to merge the folder's contents into the target instead of putting it inside.
+  else queue(placeOp(it, to, e.altKey), placeText(it, to, e.altKey), it.path, to);
+});
+
+document.addEventListener("submit", e => {
+  const f = e.target, id = encodeURIComponent(f.dataset.id);
+  e.preventDefault();
+  const body = Object.fromEntries(new FormData(f));
+  if (f.dataset.form === "edit") act("Saving", () => api("POST", `/api/disks/${id}/edit`, body));
+  if (f.dataset.form === "mkdir") {
+    const path = (f.dataset.base ? f.dataset.base + "/" : "") + (body.name || "").trim();
+    if (body.name?.trim()) queue({ op: "mkdir", path }, `New folder ${path}`, path, null); return;
+  }
+  if (f.dataset.form === "renamedir") {
+    // Renaming changes paths: apply it right away, together with anything pending before it.
+    const ops = PENDING.map(p => p.op).concat([{ op: "rename", path: f.dataset.path, name: body.name }]);
+    applyLayout(ops).then(() => { location.hash = superHref(f.dataset.path.split("/").slice(0, -1).concat(body.name).join("/")); }); return;
+  }
+  if (f.dataset.form === "moveto") {
+    const it = JSON.parse(f.dataset.item);
+    body.to = (body.to || "").split("/").map(x => x.trim()).filter(Boolean).join("/");
+    if (it.kind === "user") queue({ op: "move", path: it.path, to: body.to }, `Move ${it.path} → ${describeTarget(body.to)}`, it.path, body.to);
+    else queue(placeOp(it, body.to, !!body.merge), placeText(it, body.to, !!body.merge), it.path, body.to);
+    return;
+  }
+  if (f.dataset.form === "supersearch") { location.hash = body.q ? "#/super/search/" + encodeURIComponent(body.q) : "#/super"; return; }
+  if (f.dataset.form === "search") { location.hash = "#/search/" + encodeURIComponent(body.q || ""); return; }
+  if (f.dataset.form === "rename") { act("Renaming", () => api("POST", `/api/backups/${id}/rename`, body)); return; }
+  if (f.dataset.form === "backup") {
+    const copies = [...f.querySelectorAll("input[name=copy]:checked")].map(x => x.value);
+    act("Saving backup", () => api("POST", "/api/backups", { name: body.name, primary: body.primary, copies })); return;
+  }
+  if (f.dataset.form === "symptom") act("Saving", () => api("POST", `/api/disks/${id}/symptoms`, body));
+});
+const btn = (label, data, cls = "") => `<button class="${cls}" ${Object.entries(data).map(([k, v]) => `data-${k}="${esc(v)}"`).join(" ")} ${BUSY ? "disabled" : ""}>${esc(label)}</button>`;
+
+// ---------- page ----------
+function header(tab) {
+  const g = GIT && GIT.repo ? `${GIT.changes ? GIT.changes + " uncommitted · " : ""}${GIT.ahead ? GIT.ahead + " to push · " : ""}${GIT.behind ? GIT.behind + " to pull · " : ""}last commit ${when(GIT.last_commit)}` : "data folder is not a git repository";
+  return `<div class="top"><div><h1>Backup Manager</h1>
+    <div class="sub">Read from macOS. Drives are only ever read, never written.</div></div>
+    <div class="sync"><span>${esc(g)}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
+    ${UPDATE?.newer ? `<div class="job" style="margin-top:12px;background:var(--okb)"><div class="hd"><span><b>Backup Manager ${esc(UPDATE.latest)} is available</b> <span class="sub">(you have ${esc(UPDATE.current)})</span>${UPDATE.notes ? `<div class="sub" style="white-space:pre-wrap">${esc(UPDATE.notes)}</div>` : ""}</span>
+      ${UPDATE.url ? btn("Download", { act: "openUrl", url: UPDATE.url }, "primary") : ""}</div></div>` : ""}
+    <nav class="tabs"><a href="#/" class="${tab === "drives" ? "on" : ""}">Drives</a><a href="#/health" class="${tab === "health" ? "on" : ""}">Health</a><a href="#/backups" class="${tab === "backups" ? "on" : ""}">Backups</a><a href="#/content" class="${tab === "content" ? "on" : ""}">Volume content</a><a href="#/folders" class="${tab === "folders" ? "on" : ""}">Mac folders</a><a href="#/super" class="${tab === "super" ? "on" : ""}">Super drive</a></nav>
+    ${ERR ? `<div class="msg">${esc(ERR)}</div>` : ""}
+    ${D?.read_only ? `<div class="msg">This account cannot write to the data folder ${esc(D.read_only)}: nothing you do here will be saved. See <a href="#/help/accounts">Help: other accounts</a>.</div>` : ""}
+    ${D?.not_responding?.length ? `<div class="msg">macOS is not answering about ${D.not_responding.map(m => esc(m.replace("/Volumes/", ""))).join(", ")}: the drive probably dropped off.
+      Unplug it, wait 30 seconds and connect it again (directly, ideally with another cable); if macOS stays stuck, restart the Mac. The app keeps working meanwhile.</div>` : ""}${BUSY ? `<p class="sub">${esc(BUSY)}…</p>` : ""}`;
+}
+
+/// The pending layout changes, fixed at the bottom of the window while arranging.
+function pendingBar() {
+  const show = ARRANGE && PENDING.length && location.hash.startsWith("#/super");
+  try { document.body.classList.toggle("haspending", !!show); } catch {}
+  return show ? `<div class="pendingbar"><div class="hd"><b>${PENDING.length} pending change${PENDING.length === 1 ? "" : "s"}</b>
+      <div class="btns" style="margin:0">${btn(`Apply ${PENDING.length} change${PENDING.length === 1 ? "" : "s"}`, { act: "pendingApply" }, "primary")}${btn("Discard", { act: "pendingDiscard" })}</div></div>
+      <ol>${PENDING.map((p, i) => `<li>${esc(p.text)} <button class="mini" data-act="pendingDrop" data-index="${i}" title="Remove">✕</button></li>`).join("")}</ol></div>` : "";
+}
+
+function render() {
+  // A mistake while building a page shows up instead of leaving the previous screen (e.g. "Loading…") in place.
+  try { renderPage(); }
+  catch (e) { console.error(e); document.getElementById("app").innerHTML = `<div class="msg">This page could not be shown: ${esc(e.message)}. Go back or reload (⌘R).</div>`; }
+}
+
+function renderPage() {
+  const el = document.getElementById("app");
+  try { document.body.classList.remove("haspending"); } catch {}
+  const h = location.hash;
+  const tab = h.startsWith("#/health") ? "health" : h.startsWith("#/content") || h.startsWith("#/search") ? "content" : "drives";
+  if (h.startsWith("#/backups")) { el.innerHTML = header("backups") + backupsPage(h); return; }
+  if (h.startsWith("#/help")) {
+    el.innerHTML = header("help") + helpPage();
+    const topic = h.split("/")[2];
+    if (topic) document.getElementById("help-" + topic)?.scrollIntoView();
+    return;
+  }
+  if (h.startsWith("#/folders")) { el.innerHTML = header("folders") + foldersPage(h); return; }
+  if (h.startsWith("#/super")) { el.innerHTML = header("super") + superPage(h) + pendingBar(); return; }
+  if (tab === "content") { el.innerHTML = header(tab) + contentPage(h); return; }
+  if (!D) { el.innerHTML = header(tab) + (ERR ? "" : `<p class="sub">Loading…</p>`); return; }
+  const find = re => { const m = h.match(re); return m && D.disks.find(x => x.disk.id === decodeURIComponent(m[1])); };
+  const disk = find(/^#\/disk\/(.+)$/), hd = find(/^#\/health\/([^/]+)$/), hist = find(/^#\/health\/([^/]+)\/(?:fsck|speed|surface)$/);
+  const histType = hist && h.split("/").pop();
+  el.innerHTML = header(tab) + (disk ? detail(disk) : hist ? checkHistory(hist, histType) : hd ? healthDetail(hd) : tab === "health" ? healthOverview() : overview());
+}
+
+const spaceCell = r => {
+  if (!r) return "–";
+  const used = r.volumes.reduce((a, x) => a + x.used_bytes, 0), tot = r.volumes.reduce((a, x) => a + x.total_bytes, 0);
+  return `<div class="ubar"><i style="width:${pct(used, tot)}%"></i></div><span class="sub">${bytes(tot - used)} free · ${pct(used, tot)}% used</span>`;
+};
+const serialText = d => d.serial || (d.enclosure?.serial_text ? d.enclosure.serial_text : d.enclosure?.serial) || "not reported";
+const encName = e => e ? [e.vendor, e.product].filter(Boolean).join(" ") : "";
+
+function overview() {
+  const byId = Object.fromEntries(D.disks.map(v => [v.disk.id, v]));
+  const conn = D.connected.map(c => {
+    const s = c.snapshot, rec = c.disk_id && byId[c.disk_id];
+    return `<div class="card"><div class="hd"><b>${esc(rec ? rec.disk.label : s.volumes.map(x => x.name).join(" · "))}</b>
+        ${rec ? verdictPill(verdict(rec)) : pill("warn", "new drive")}</div>
+      <div class="sub">${esc(s.model || encName(s.enclosure) || "unknown model")} · ${bytes(s.size_bytes)} · ${kind(s)} · ${esc(s.device)}</div>
+      <div class="sub">${s.volumes.map(x => `${esc(x.name)} (${esc(x.filesystem || "?")}, ${bytes(x.free_bytes)} free)`).join("<br>")}</div>
+      <div class="sub">${esc(s.connection?.summary || s.bus_protocol || "")}</div>
+      <div class="btns">${btn("Read", { act: "read", device: s.device }, "primary")}${rec ? `<a href="#/health/${encodeURIComponent(rec.disk.id)}">Health</a>` : ""}</div></div>`;
+  }).join("");
+  const rows = D.disks.map(v => {
+    const d = v.disk, r = last(v.readings), vd = verdict(v), top = vd.reasons.find(x => x.level !== "info");
+    return `<tr class="link" data-href="#/disk/${encodeURIComponent(d.id)}">
+      <td><b>${esc(d.label)}</b>${v.connected_as ? ` ${pill("ok", "connected")}` : ""}<div class="sub">${esc(d.location || "")}</div></td>
+      <td>${esc(d.model || encName(d.enclosure) || "–")}<div class="sub mono">${esc(serialText(d))}</div></td>
+      <td class="r num">${bytes(d.size_bytes)}</td><td>${mediaCell(v)}</td>
+      <td>${v.volumes.length === 1 ? formatCell(v.volumes[0].filesystem, media(v).kind) : ""}</td>
+      <td class="sub">${v.volumes.length > 1 ? `${v.volumes.length} volumes` : ""}</td>
+      <td class="num" style="min-width:140px">${spaceCell(r)}</td>
+      <td><a href="#/health/${encodeURIComponent(d.id)}">${verdictPill(vd)}</a>${top ? `<div class="sub">${esc(top.text)}${vd.reasons.filter(x => x.level !== "info").length > 1 ? " …" : ""}</div>` : ""}</td>
+      <td>${v.volumes.length === 1 ? rolePill(v.volumes[0].uuid) : ""}</td>
+      <td class="r num">${speedCell(v)}</td>
+      <td class="sub">${esc(r?.connection?.summary || r?.bus_protocol || "–")}</td>
+      <td class="sub">${day(d.last_read)}</td></tr>${v.volumes.length > 1 ? v.volumes.map(x => {
+        const rv = r?.volumes.find(y => y.uuid === x.uuid);
+        return `<tr class="link" data-href="#/disk/${encodeURIComponent(d.id)}"><td style="padding-left:20px">${esc(x.name)}</td><td></td>
+          <td class="r num sub">${bytes(x.size_bytes)}</td><td></td><td>${formatCell(x.filesystem, media(v).kind)}</td><td></td>
+          <td class="num">${rv ? `<div class="ubar"><i style="width:${pct(rv.used_bytes, rv.total_bytes)}%"></i></div><span class="sub">${bytes(rv.free_bytes)} free</span>` : `<span class="sub">not mounted</span>`}</td>
+          <td></td><td>${rolePill(x.uuid)}</td><td></td><td></td><td></td></tr>`; }).join("") : ""}`;
+  }).join("");
+  return `<h2>Connected now ${D.connected.length > 1 ? btn("Read all", { act: "read" }) : ""}</h2>
+    ${D.connected.length ? `<div class="grid">${conn}</div>` : `<div class="card empty">No external drive connected.</div>`}
+    <h2>All drives <span class="sub">${D.disks.length}</span></h2>
+    <div class="tw">${D.disks.length ? `<table><tr><th>Label</th><th>Model / serial</th><th class="r">Size</th><th>Type</th><th>Format</th><th>Volumes</th><th>Space (last read)</th><th>Health</th><th>Backup</th><th class="r">Speed</th><th>Connection</th><th>Last read</th></tr>${rows}</table>`
+      : `<div class="empty">No drives recorded yet. Connect a drive and press Read.</div>`}</div>`;
+}
+
+/// Hard drive or SSD: reported by the disk, else guessed from random-read timing (speed test, or macOS counters).
+function media(v) {
+  const d = v.disk, k = kind(d);
+  if (k !== "–") return { kind: k, how: "reported" };
+  const test = last(v.checks.filter(c => c.type === "speed" && c.status === "ok"));
+  if (test) return test.speed.random_ms_avg >= 2 ? { kind: "HDD", how: "speed test" } : test.speed.random_ms_avg < 1 ? { kind: "SSD", how: "speed test" } : { kind: "–" };
+  const io = last(v.readings)?.io, ms = io && io.read_ops > 1000 ? msPerOp(io) : null;
+  if (ms != null) return ms >= 2 ? { kind: "HDD", how: "read timing" } : ms < 0.5 ? { kind: "SSD", how: "read timing" } : { kind: "–" };
+  return { kind: "–" };
+}
+const mediaCell = v => { const m = media(v); return m.kind === "–" ? "–" : m.how === "reported" ? m.kind : `${m.kind}<div class="sub">from ${m.how}</div>`; };
+
+/// Whether a volume's format suits the drive: { level: "warn" | "info" | "", short, text }.
+function formatAdvice(fs, m) {
+  const f = (fs || "").toLowerCase();
+  if (/exfat|ms-dos|fat32|fat16/.test(f)) return { level: "warn", short: "not recommended", text: "No journal: easily damaged if unplugged without ejecting. Use Mac OS Extended (Journaled) or APFS for backups." };
+  if (/ntfs/.test(f)) return { level: "warn", short: "read-only on Mac", text: "macOS can read NTFS but not write it." };
+  if (/apfs/.test(f) && m === "HDD") return { level: "warn", short: "not optimal", text: "APFS on a hard drive is slow with many files (scans, Spotlight, Finder), more so when nearly full. Mac OS Extended (Journaled) is better for hard-drive backups." };
+  if (/apfs/.test(f) && m === "–") return { level: "info", short: "check", text: "APFS is slow with many files if this is a hard drive; run a speed test to find out." };
+  if (/hfs/.test(f) && m === "SSD") return { level: "info", short: "APFS better", text: "On an SSD, APFS is the better format." };
+  return { level: "", short: "", text: "" };
+}
+const fsShort = fs => (fs || "–").replace("Journaled HFS+", "Mac OS Extended (Journaled)").replace("HFS+", "Mac OS Extended");
+const formatCell = (fs, m) => { const a = formatAdvice(fs, m);
+  return `${esc(fsShort(fs))}${a.level ? `<div><span class="pill ${a.level === "warn" ? "warn" : ""}" title="${esc(a.text)}">${esc(a.short)}</span></div>` : ""}`; };
+
+/// Read speed of a drive: measured (speed test), observed (macOS counters since connected), estimated (link + type).
+function speedInfo(v) {
+  const d = v.disk, r = last(v.readings), io = r?.io;
+  const test = last(v.checks.filter(c => c.type === "speed" && c.status === "ok"));
+  const measured = test ? { mbps: speedAvg(test), date: test.finished_at } : null;
+  const observed = io && io.bytes_read > 200e6 && io.read_time_ns > 0 ? { mbps: io.bytes_read / (io.read_time_ns / 1e9) / 1e6, read: io.bytes_read } : null;
+  const bps = r?.connection?.link_bps;
+  const link = bps == null ? null : bps < 1e9 ? bps / 8e6 * 0.75 : bps < 6e9 ? 420 : bps < 11e9 ? 900 : bps / 8e6 * 0.8;
+  const k = media(v).kind, nvme = /pci|nvme/i.test(r?.bus_protocol || "");
+  const mediaMbps = k === "SSD" ? (nvme ? 2000 : 500) : 130;
+  const why = [k === "–" ? "assuming a portable hard drive (~130 MB/s)" : k === "SSD" ? `${nvme ? "NVMe" : "SATA"} SSD (~${mediaMbps} MB/s)` : "hard drive (~130 MB/s)",
+               link != null ? `${r.connection.summary.split(";")[0]} (~${Math.round(link)} MB/s in practice)` : "connection unknown"];
+  const estimated = { mbps: link != null ? Math.min(link, mediaMbps) : mediaMbps, why: why.join(", "), limit: link != null && link < mediaMbps ? "connection" : "drive" };
+  const best = measured?.mbps || observed?.mbps || estimated.mbps;
+  const used = r ? r.volumes.reduce((a, x) => a + x.used_bytes, 0) : null;
+  return { measured, observed, estimated, best, used };
+}
+
+/// A volume's backup role, from D.backups.
+function roleOf(uuid) {
+  for (const b of Object.values(D.backups || {})) {
+    if (b.primary === uuid) return { role: "primary", backup: b, text: `Primary · ${b.name}${b.copies.length ? "" : " (no copy yet)"}` };
+    if (b.copies.includes(uuid)) return { role: "copy", backup: b, text: `Copy of ${D.volume_labels[b.primary] || b.name}` };
+  }
+  return { role: "none", text: "" };
+}
+const rolePill = uuid => { const r = roleOf(uuid); return r.role === "none" ? `<span class="sub">–</span>` : pill(r.role === "primary" ? "ok" : "", r.text); };
+function roleSelect(uuid) {
+  const r = roleOf(uuid);
+  const opts = [["none", "", "Not in a backup"], ["primary", "", "Primary"]].concat(Object.values(D.backups || {}).filter(b => b.primary !== uuid)
+    .map(b => ["copy", b.id, `Copy of ${b.name} (${D.volume_labels[b.primary] || ""})`]));
+  return `<select data-role="${esc(uuid)}" ${BUSY ? "disabled" : ""}>${opts.map(([role, id, t]) =>
+    `<option value="${role}|${esc(id)}" ${r.role === role && (role !== "copy" || r.backup.id === id) ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>`;
+}
+document.addEventListener("change", e => {
+  const sel = e.target.closest("select[data-role]");
+  if (!sel) return;
+  const [role, backup] = sel.value.split("|");
+  act("Saving", () => api("POST", `/api/volumes/${sel.dataset.role}/role`, { role, backup }));
+});
+
+/// Speed for the drives table: the best figure and where it comes from.
+function speedCell(v) {
+  if (!v.readings.length) return "–";
+  const sp = speedInfo(v);
+  const [val, src] = sp.measured ? [sp.measured.mbps, "measured"] : sp.observed ? [sp.observed.mbps, "observed"] : [sp.estimated.mbps, "estimated"];
+  const slow = sp.measured && sp.measured.mbps < sp.estimated.mbps * 0.5;
+  return `<span class="${slow ? "warnt" : ""}">${src === "estimated" ? "~" : ""}${Math.round(val)} MB/s</span><div class="sub">${src}${slow ? " · slow" : ""}</div>`;
+}
+
+function detail(v) {
+  const d = v.disk, r = last(v.readings), id = d.id;
+  const e = d.enclosure;
+  const vols = v.volumes.map(x => {
+    const rv = r?.volumes.find(y => y.uuid === x.uuid);
+    return `<tr><td><b>${esc(x.name)}</b><div class="sub mono">${esc(x.uuid)}</div></td>
+      <td>${esc(fsShort(x.filesystem))}${x.case_sensitive ? " · case-sensitive" : ""}${x.encrypted ? " · encrypted" : ""}${(a => a.level ? `<div class="${a.level === "warn" ? "warnt" : "sub"}" style="font-size:12px">${esc(a.text)}</div>` : "")(formatAdvice(x.filesystem, media(v).kind))}</td>
+      <td class="r num">${bytes(x.size_bytes)}</td>
+      <td class="num" style="min-width:140px">${rv ? `<div class="ubar"><i style="width:${pct(rv.used_bytes, rv.total_bytes)}%"></i></div><span class="sub">${bytes(rv.used_bytes)} used · ${bytes(rv.free_bytes)} free</span>` : "<span class='sub'>not in last read</span>"}</td>
+      <td>${roleSelect(x.uuid)}</td>
+      <td class="sub">${day(x.first_seen)}</td></tr>`;
+  }).join("");
+  const hidden = d.identity_source ? "" : "not reported: the USB enclosure answers instead of the disk";
+  return `<p class="sub"><a href="#/">← All drives</a></p>
+    <div class="hd"><h2 style="margin:6px 0">${esc(d.label)}</h2><a href="#/health/${encodeURIComponent(id)}">${verdictPill(verdict(v))}</a></div>
+    <div class="cols">
+      <div class="card"><div class="lbl">Disk</div><dl>
+        <dt>Model</dt><dd>${esc([d.vendor, d.model].filter(Boolean).join(" ") || hidden)}${d.identity_source === "smart" ? ` <span class="sub">(via SMART)</span>` : ""}</dd>
+        <dt>Serial</dt><dd class="mono">${esc(d.serial || hidden)}</dd>
+        <dt>Firmware</dt><dd>${esc(d.firmware || "–")}</dd>
+        <dt>Size</dt><dd>${bytes(d.size_bytes)} · ${(m => m.kind === "–" ? "HDD or SSD unknown" : m.kind + (m.how !== "reported" ? ` <span class="sub">(from ${m.how})</span>` : ""))(media(v))}${d.block_size ? ` · ${d.block_size}-byte blocks` : ""}</dd>
+        <dt>Partition map</dt><dd>${esc(d.partition_scheme || "–")}</dd>
+        ${(() => { const sp = speedInfo(v), mb = x => `${Math.round(x)} MB/s`;
+          return `<dt>Speed</dt><dd>${sp.measured ? `<b>${mb(sp.measured.mbps)}</b> measured <span class="sub">(speed test ${day(sp.measured.date)})</span>` : sp.observed ? `<b>${mb(sp.observed.mbps)}</b> observed` : `<b>~${mb(sp.estimated.mbps)}</b> estimated`}
+            ${sp.measured && sp.observed ? `<div class="sub">${mb(sp.observed.mbps)} observed since connected (${bytes(sp.observed.read)} read)</div>` : !sp.measured && sp.observed ? `<div class="sub">from ${bytes(sp.observed.read)} read since connected</div>` : ""}
+            <div class="sub">${sp.measured || sp.observed ? `Estimate ~${mb(sp.estimated.mbps)}: ` : ""}${esc(sp.estimated.why)}; limited by the ${sp.estimated.limit}.</div>
+            ${sp.measured && sp.measured.mbps < sp.estimated.mbps * 0.5 ? `<div class="warnt">Measured speed is less than half the estimate: check cable, port or hub (see Health).</div>` : ""}
+            <div class="sub">At ${mb(sp.best)}: reading all data (${bytes(sp.used)}) takes about ${dur(sp.used / (sp.best * 1e6))}; a full surface read about ${dur(d.size_bytes / (sp.best * 1e6))}.</div>
+            ${!sp.measured ? `<div class="sub"><a href="#/health/${encodeURIComponent(id)}">Run a speed test</a> for a measured value.</div>` : ""}</dd>`; })()}
+        <dt>First seen</dt><dd>${when(d.first_seen)}</dd>
+        <dt>Last read</dt><dd>${when(d.last_read)}${v.connected_as ? ` · connected now as ${esc(v.connected_as)}` : ""}</dd>
+        <dt>Id</dt><dd class="mono">${esc(id)}</dd></dl>
+        ${e ? `<div class="lbl" style="margin-top:14px">USB enclosure</div><dl>
+          <dt>Product</dt><dd>${esc(encName(e) || "–")}</dd>
+          <dt>Serial</dt><dd class="mono">${esc(e.serial || "–")}${e.serial_text ? ` <span class="sub">= ${esc(e.serial_text)}</span>` : ""}</dd>
+          <dt>Firmware</dt><dd>${esc(e.firmware || "–")}</dd></dl>` : ""}</div>
+      <div class="card"><div class="lbl">Your details</div>
+        <form data-form="edit" data-id="${esc(id)}"><dl>
+          <dt>Label</dt><dd><input type="text" name="label" value="${esc(d.label)}" placeholder="the disk's label"></dd>
+          <dt>Location</dt><dd><input type="text" name="location" value="${esc(d.location || "")}" placeholder="where it is kept"></dd>
+          <dt>Purchased</dt><dd><input type="date" name="purchase_date" value="${esc(d.purchase_date || "")}"></dd>
+          <dt>Notes</dt><dd><textarea name="notes">${esc(d.notes || "")}</textarea></dd>
+          <dt></dt><dd><button class="primary" ${BUSY ? "disabled" : ""}>Save</button></dd></dl></form></div>
+    </div>
+    <h2>Volumes</h2>
+    <div class="tw"><table><tr><th>Volume</th><th>Filesystem</th><th class="r">Size</th><th>Space (last read)</th><th>Backup role</th><th>First seen</th></tr>${vols}</table></div>
+    <h2>Readings <span class="sub">${v.readings.length}</span></h2>
+    <div class="tw"><table><tr><th>Read at</th><th class="r">Used</th><th>Connection</th><th>Device</th></tr>${v.readings.slice().reverse().map(x =>
+      `<tr><td>${when(x.read_at)}</td><td class="r num">${bytes(x.volumes.reduce((a, y) => a + y.used_bytes, 0))}</td><td class="sub">${esc(x.connection?.summary || x.bus_protocol || "–")}</td><td class="sub mono">${esc(x.device)}</td></tr>`).join("")}</table></div>
+    <p class="btns">${btn("Forget this drive", { act: "forget", id, label: d.label }, "danger")}</p>`;
+}
+
+// ---------- health ----------
+function healthOverview() {
+  const rows = D.disks.map(v => {
+    const vd = verdict(v), d = v.disk, job = D.jobs.find(j => j.disk_id === d.id && j.type !== "scan");
+    const shown = vd.reasons.filter(x => x.level !== "info").slice(0, 4);
+    return `<tr class="link" data-href="#/health/${encodeURIComponent(d.id)}">
+      <td><b>${esc(d.label)}</b>${v.connected_as ? ` ${pill("ok", "connected")}` : ""}<div class="sub">${esc(d.model || encName(d.enclosure))} · ${kind(d)}</div></td>
+      <td>${verdictPill(vd)}${shown.length ? `<ul class="reasons">${shown.map(x => `<li class="${x.level === "bad" ? "badt" : "warnt"}">${esc(x.text)}</li>`).join("")}</ul>` : ""}</td>
+      <td class="sub">${lastCheck(v, "fsck")}</td><td class="sub">${lastCheck(v, "speed")}</td><td class="sub">${lastCheck(v, "surface")}</td><td class="sub">${lastCheck(v, "checksum")}</td>
+      <td class="sub" style="min-width:180px">${job ? jobBlock(job, v, true) : day(d.last_read)}</td></tr>`;
+  }).join("");
+  return `<h2>Health <span class="sub">${D.disks.length} drives</span></h2>
+    <div class="tw">${D.disks.length ? `<table><tr><th>Drive</th><th>Verdict</th><th>Filesystem check</th><th>Speed test</th><th>Surface read</th><th>Checksums</th><th>Last read / running</th></tr>${rows}</table>`
+      : `<div class="empty">No drives recorded yet.</div>`}</div>
+    <p class="sub">Healthy / Watch / At risk combine everything below; open a drive for details and to start checks.
+    Rules: errors, failing SMART, unreadable areas, filesystem problems or files changed silently (checksums) → At risk; retries, log errors, slow link, slowing down, age, symptoms, long unpowered → Watch.</p>`;
+}
+/// Progress of a running check: fraction done (null = unknown), time left, how it was estimated.
+function jobProgress(job, v) {
+  const elapsed = (Date.now() - new Date(job.started_at)) / 1000;
+  if (job.type === "surface" && job.surface) {
+    const st = job.surface, rate = st.seconds > 0 ? st.bytes_done / st.seconds : 0;
+    return { frac: st.size_bytes ? st.bytes_done / st.size_bytes : 0, left: rate ? (st.size_bytes - st.bytes_done) / rate : null, elapsed, how: `${Math.round(rate / 1e6)} MB/s` };
+  }
+  if (job.type === "checksum" && job.checksum) {
+    const st = job.checksum, rate = st.seconds > 0 ? st.bytes_done / st.seconds : 0;
+    return { frac: st.bytes_total ? st.bytes_done / st.bytes_total : 0, left: rate ? (st.bytes_total - st.bytes_done) / rate : null, elapsed,
+             how: `${num(st.files_done)} of ${num(st.files_total)} files · ${Math.round(rate / 1e6)} MB/s` };
+  }
+  if (job.type === "speed") {
+    const f = job.progress ?? 0;
+    return { frac: f, left: f > 0.05 ? elapsed * (1 - f) / f : Math.max(5, 30 - elapsed), elapsed, how: f > 0.05 ? "" : "usually about 30 s" };
+  }
+  if (job.type === "scan") {
+    const prev = (CONTENT.find(c => c.volume.uuid === job.volume_uuid) || FOLDERS.find(f => f.folder.id === job.volume_uuid))?.last_scan;
+    const n = job.scan_files || 0, total = prev && prev.status === "complete" ? prev.files : null;
+    if (total) { const f = Math.min(0.99, n / total); return { frac: f, left: f > 0.02 ? elapsed * (1 - f) / f : null, elapsed, how: `${num(n)} of about ${num(total)} files`, about: true }; }
+    return { frac: null, left: null, elapsed, how: `${num(n)} files so far · first scan: no estimate yet` };
+  }
+  if (job.type === "fsck") {
+    // diskutil reports no progress: estimate from the last check of the same volume.
+    const prev = last(v.checks.filter(c => c.type === "fsck" && c.volume_uuid === job.volume_uuid && c.status !== "failed"));
+    const took = prev ? (new Date(prev.finished_at) - new Date(prev.started_at)) / 1000 : null;
+    if (took > 0) return { frac: Math.min(0.97, elapsed / took), left: Math.max(0, took - elapsed), elapsed, how: `the last check took ${dur(took)}`, about: true };
+    return { frac: null, left: null, elapsed, how: "first check of this volume: no estimate yet" };
+  }
+  return { frac: null, left: null, elapsed, how: "" };
+}
+
+function jobBlock(job, v, compact) {
+  const p = jobProgress(job, v), name = { scan: "Content scan", fsck: "Filesystem check", speed: "Speed test", surface: "Surface read", checksum: "Checksums" }[job.type] || job.type;
+  const left = p.left == null ? "" : p.left < 1 && p.frac >= 0.97 ? "finishing…" : `${p.about ? "about " : ""}${dur(p.left)} left`;
+  const line = [p.frac != null ? `${(p.frac * 100).toFixed(p.frac < 0.1 ? 1 : 0)} %` : null, left, `running for ${dur(p.elapsed)}`, p.how].filter(Boolean).join(" · ");
+  const bar = `<div class="prog ${p.frac == null ? "ind" : ""}"><i style="width:${p.frac == null ? 30 : (p.frac * 100).toFixed(1)}%"></i></div>`;
+  return compact ? `<b>${esc(name)}</b>${bar}<span class="sub">${esc(line)}</span>`
+    : `<div class="job"><div class="hd"><b>${esc(name)} running</b><span class="sub">${esc(job.detail)}</span></div>${bar}<div class="sub">${esc(line)}</div></div>`;
+}
+
+/// Speed test rows; each compared with the drive's first successful test.
+function speedTable(rows, all) {
+  const first = all.find(c => c.status === "ok");
+  const vs = c => {
+    if (!first || c === first || c.status !== "ok") return "";
+    const d = speedAvg(c) / speedAvg(first) - 1, cls = d < RULES.speedDrop - 1 ? "warnt" : "sub";
+    return `<div class="${cls}">${d >= 0 ? "+" : ""}${Math.round(d * 100)} % vs first</div>`;
+  };
+  return `<table><tr><th>Date</th><th>Sequential MB/s (0 · 25 · 50 · 75 · 95 %)</th><th class="r">Random 4 KiB</th></tr>${rows.map(c =>
+    `<tr><td>${when(c.finished_at)}<div class="sub mono">${esc(c.device)}</div></td>
+      <td>${c.speed ? c.speed.zones.map(z => num(z.mbps)).join(" · ") + vs(c) : `${pill("bad", c.status)} <span class="sub">${esc(c.summary)}</span>`}</td>
+      <td class="r">${c.speed ? `${c.speed.random_ms_avg} ms<div class="sub">p90 ${c.speed.random_ms_p90} ms</div>` : ""}</td></tr>`).join("")}</table>`;
+}
+
+const CHECK_NAMES = { scan: ["Content scan", "Content scans"], fsck: ["Filesystem check", "Filesystem checks"], speed: ["Speed test", "Speed tests"], surface: ["Surface read", "Surface reads"], checksum: ["Checksum run", "Checksum runs"] };
+const histLink = (v, t) => { const n = v.checks.filter(c => c.type === t).length;
+  return n > 1 ? `<p class="sub"><a href="#/health/${encodeURIComponent(v.disk.id)}/${t}">All ${CHECK_NAMES[t][1].toLowerCase()} (${n}) →</a></p>` : ""; };
+const statusPill = c => pill(["ok", "complete"].includes(c.status) ? "ok" : ["problems", "failed"].includes(c.status) ? "bad" : "warn", c.status);
+
+/// Full history of one kind of check on one drive, newest first.
+function checkHistory(v, t) {
+  const id = v.disk.id, all = v.checks.filter(c => c.type === t), rows = all.slice().reverse();
+  let table, note = "";
+  if (t === "checksum") {
+    table = `<table><tr><th>Date</th><th>Volume</th><th>Result</th><th class="r">Verified</th><th class="r">New</th><th class="r">Changed silently</th><th class="r">Unreadable</th><th class="r">Took</th></tr>${rows.map(c => { const st = c.checksum || {};
+      return `<tr><td>${when(c.finished_at)}</td><td>${esc(c.volume_name || "")}</td><td>${statusPill(c)}</td><td class="r num">${st.verified ? num(st.verified.files) : "–"}</td>
+        <td class="r num">${st.baseline ? num(st.baseline.files) : "–"}</td><td class="r num ${st.mismatch_count ? "badt" : ""}">${num(st.mismatch_count || 0)}</td>
+        <td class="r num ${st.unreadable_count ? "badt" : ""}">${num(st.unreadable_count || 0)}</td><td class="r sub">${dur(st.seconds)}</td></tr>`; }).join("")}</table>`;
+    note = "Each pause is a separate entry; a resumed run continues where it stopped.";
+  } else if (t === "speed") {
+    table = speedTable(rows, all);
+    note = `Each test reads 256 MiB at 0, 25, 50, 75 and 95 % of the disk (hard drives are slower towards the end), then 300 random 4 KiB reads. A drop of more than ${Math.round((1 - RULES.speedDrop) * 100)} % from the first test makes the drive "Watch".`;
+  } else if (t === "fsck") {
+    table = `<table><tr><th>Date</th><th>Volume</th><th>Result</th><th>Took</th></tr>${rows.map(c => `<tr><td>${when(c.finished_at)}</td><td>${esc(c.volume_name || "–")}</td>
+      <td>${statusPill(c)} <span class="sub">${esc(c.summary)}</span>${c.output ? `<details><summary>Report</summary><pre>${esc(c.output)}</pre></details>` : ""}</td>
+      <td class="sub">${dur((new Date(c.finished_at) - new Date(c.started_at)) / 1000)}</td></tr>`).join("")}</table>`;
+  } else {
+    table = `<table><tr><th>Date</th><th>Result</th><th class="r">Done</th><th class="r">Unreadable</th><th class="r">Slow spots</th><th class="r">Speed</th></tr>${rows.map(c => { const st = c.surface || {};
+      return `<tr><td>${when(c.finished_at)}<div class="sub mono">${esc(c.device)}</div></td><td>${statusPill(c)} <span class="sub">${esc(c.summary)}</span></td>
+      <td class="r">${st.size_bytes ? (st.bytes_done / st.size_bytes * 100).toFixed(1) + " %" : "–"}</td><td class="r">${st.unreadable ? st.unreadable.length + " MiB" : "–"}</td>
+      <td class="r">${st.slow ? st.slow.length : "–"}</td><td class="r">${st.seconds ? Math.round(st.bytes_done / st.seconds / 1e6) + " MB/s" : "–"}</td></tr>`; }).join("")}</table>`;
+    note = "Each pause is a separate entry; a resumed read continues the same run.";
+  }
+  return `<p class="sub"><a href="#/health">← Health</a> · <a href="#/health/${encodeURIComponent(id)}">${esc(v.disk.label)}</a></p>
+    <h2 style="margin:6px 0 12px">${CHECK_NAMES[t][1]} · ${esc(v.disk.label)} <span class="sub">${all.length}</span></h2>
+    <div class="tw">${all.length ? table : `<div class="empty">Never run.</div>`}</div>${note ? `<p class="sub">${note}</p>` : ""}`;
+}
+
+const lastCheck = (v, t) => { const c = last(v.checks.filter(x => x.type === t)); return c ? `${day(c.finished_at)}<br>${esc(c.summary)}` : "never"; };
+
+function healthDetail(v) {
+  const d = v.disk, id = d.id, r = last(v.readings), vd = verdict(v), io = r?.io || {}, sm = r?.smart;
+  const conn = !!v.connected_as, job = D.jobs.find(j => j.disk_id === id && j.type !== "scan");
+  const reasons = g => { const l = vd.reasons.filter(x => x.group === g); return l.length ? `<ul class="reasons">${l.map(x => `<li class="${x.level === "bad" ? "badt" : x.level === "warn" ? "warnt" : "sub"}">${esc(x.text)}</li>`).join("")}</ul>` : `<p class="sub okt">Nothing to report.</p>`; };
+  const gbRead = (io.bytes_read || 0) / 1e9, errs = (io.read_errors || 0) + (io.write_errors || 0);
+
+  // A
+  const A = `<div class="card"><div class="lbl">At each read (automatic)</div>${r ? `<dl>
+      <dt>I/O errors (read / write)</dt><dd>${num(io.read_errors)} / ${num(io.write_errors)}</dd>
+      <dt>Retries (read / write)</dt><dd>${num(io.read_retries)} / ${num(io.write_retries)}</dd>
+      <dt>Read since connected</dt><dd>${bytes(io.bytes_read)}${gbRead >= 1 ? ` · ${(errs / gbRead).toFixed(3)} errors per GB` : ""}</dd>
+      <dt>Time per read</dt><dd>${msPerOp(io) != null ? msPerOp(io).toFixed(2) + " ms" : "–"} <span class="sub">(${num(io.read_ops)} reads)</span></dd>
+      <dt>macOS log</dt><dd>${r.log ? `${r.log.count} disk error message${r.log.count === 1 ? "" : "s"} since ${when(r.log.since)}` : "–"}</dd>
+      <dt>Connection</dt><dd>${esc(r.connection?.summary || r.bus_protocol || "–")}</dd>
+      <dt>Connected since</dt><dd>${when(r.volumes.map(x => x.mounted_at).filter(Boolean).sort()[0])}</dd>
+      <dt>Last powered (read)</dt><dd>${when(r.read_at)} <span class="sub">(${daysSince(r.read_at)} days ago)</span></dd>
+    </dl>${r.log?.lines?.length ? `<details><summary>Log messages</summary><pre>${esc(r.log.lines.join("\n"))}</pre></details>` : ""}
+    ${r.changes?.length ? `<div class="lbl" style="margin-top:10px">Changes at this reading</div><ul class="reasons">${r.changes.map(c => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}` : `<p class="sub">Not read yet.</p>`}
+    <div class="lbl" style="margin-top:12px">Findings</div>${reasons("A")}</div>`;
+
+  // B
+  const vols = v.volumes.map(x => {
+    const f = last(v.checks.filter(c => c.type === "fsck" && c.volume_uuid === x.uuid));
+    return `<tr><td>${esc(x.name)}</td><td>${f ? `${pill(f.status === "ok" ? "ok" : f.status === "problems" ? "bad" : "warn", f.status)} <span class="sub">${day(f.finished_at)}</span>` : "<span class='sub'>never</span>"}</td>
+      <td class="r">${conn ? btn("Check", { act: "fsck", id, volume: x.uuid }) : ""}</td></tr>`;
+  }).join("");
+  const speeds = v.checks.filter(c => c.type === "speed");
+  const surf = v.checks.filter(c => c.type === "surface");
+  const running = job?.type === "surface" ? job.surface : null, pending = v.surface_pending;
+  const sstate = running || pending || last(surf)?.surface;
+  const zones = st => st ? `<div class="zones">${st.zones.map(z => { const mx = Math.max(...st.zones.filter(Boolean), 1); return z == null ? `<i class="na" style="height:2px"></i>` : `<i style="height:${Math.max(2, z / mx * 100)}%" title="${z} MB/s"></i>`; }).join("")}</div><div class="sub">MB/s across the disk, start → end</div>` : "";
+  const B = `<div class="card"><div class="lbl">Checks you start</div>
+    ${job ? jobBlock(job, v, false) : ""}
+    ${!conn ? `<p class="sub">Connect the drive to start checks.</p>` : ""}
+    <h3 style="font-size:14px;margin:10px 0 4px">Filesystem check <span class="sub">diskutil verifyVolume, only checks, minutes</span></h3>
+    <table>${vols}</table>
+    ${(() => { const f = last(v.checks.filter(c => c.type === "fsck")); return f?.output ? `<details><summary>Last report (${esc(f.volume_name)})</summary><pre>${esc(f.output)}</pre></details>` : ""; })()}
+    ${histLink(v, "fsck")}
+    <h3 style="font-size:14px;margin:14px 0 4px">Speed test <span class="sub">raw read at 5 places + 300 random reads, ~30 s, admin password</span></h3>
+    ${speeds.length ? speedTable([last(speeds)], speeds) + histLink(v, "speed") : `<p class="sub">Never run.</p>`}
+    ${conn ? `<div class="btns">${btn("Run speed test", { act: "speed", id }, "")}</div>` : ""}
+    <h3 style="font-size:14px;margin:14px 0 4px">Surface read <span class="sub">reads every byte once, resumable, hours, admin password</span></h3>
+    ${sstate ? `<div class="prog"><i style="width:${sstate.bytes_done / sstate.size_bytes * 100}%"></i></div>
+      <div class="sub">${(sstate.bytes_done / sstate.size_bytes * 100).toFixed(1)} % · ${bytes(sstate.bytes_done)} of ${bytes(sstate.size_bytes)} · ${sstate.bytes_done < sstate.size_bytes && sstate.seconds > 0 ? `${running ? "" : "about "}${dur((sstate.size_bytes - sstate.bytes_done) / (sstate.bytes_done / sstate.seconds))} left${running ? "" : " when resumed"} · ` : ""}${sstate.seconds ? Math.round(sstate.bytes_done / sstate.seconds / 1e6) : 0} MB/s · ${sstate.unreadable.length} unreadable MiB · ${sstate.slow.length} slow spots${running ? "" : " · " + esc(sstate.status)}${sstate.message ? " · " + esc(sstate.message) : ""}</div>${zones(sstate)}` : `<p class="sub">Never run.</p>`}
+    ${conn || running ? `<div class="btns">${running ? btn("Pause", { act: "surface", id, op: "pause" }) : pending ? btn("Resume", { act: "surface", id, op: "resume" }, "primary") + btn("Start over", { act: "surface", id, op: "start" }) : btn("Start surface read", { act: "surface", id, op: "start" })}</div>` : ""}
+    ${(() => { const c = last(v.checks.filter(k => k.type === "surface")); return c?.output ? `<details><summary>Why the last run stopped: ${esc(c.surface?.message || "")}</summary><pre>${esc(c.output)}</pre></details>` : ""; })()}
+    ${histLink(v, "surface")}
+    <h3 style="font-size:14px;margin:14px 0 4px">Checksums <span class="sub">SHA-256 of every file of the last scan; about once a year; hours</span></h3>
+    <table>${v.volumes.map(x => { const c = last(v.checks.filter(k => k.type === "checksum" && k.volume_uuid === x.uuid));
+      const pend = (v.checksum_pending || []).find(p => p.volume === x.uuid), run = job?.type === "checksum" && job.volume_uuid === x.uuid;
+      const scanned = CONTENT.find(k => k.volume.uuid === x.uuid)?.last_scan;
+      return `<tr><td>${esc(x.name)}</td><td>${c ? `${statusPill(c)} <span class="sub">${day(c.finished_at)} · ${esc(c.summary.replace(/^[^:]*: /, ""))}</span>` : `<span class="sub">${v.checksums_known?.[x.uuid] ? "baseline recorded" : "never"}</span>`}</td>
+        <td class="r">${run ? btn("Pause", { act: "checksum", uuid: x.uuid, op: "pause" })
+          : conn && !job ? (pend ? btn("Resume", { act: "checksum", uuid: x.uuid, op: "resume" }, "primary") + btn("Start over", { act: "checksum", uuid: x.uuid, op: "start" })
+            : scanned ? btn(c || v.checksums_known?.[x.uuid] ? "Verify" : "Start", { act: "checksum", uuid: x.uuid, op: "start" }) : `<span class="sub">scan first</span>`) : ""}</td></tr>`; }).join("")}</table>
+    ${(() => { const c = last(v.checks.filter(k => k.type === "checksum" && k.checksum)); const st = c?.checksum;
+      return st && (st.mismatch_count || st.unreadable_count) ? `<details open><summary class="badt">Problems in the last run</summary><div class="tw"><table>${st.mismatches.map(m =>
+        `<tr><td>${esc(m.path)}<div class="sub">content changed, size and date did not</div></td><td class="r num">${bytes(m.size)}</td></tr>`).join("")}${st.unreadable.map(m =>
+        `<tr><td>${esc(m.path)}<div class="sub">unreadable: ${esc(m.error || "")}</div></td><td class="r num">${bytes(m.size)}</td></tr>`).join("")}</table></div></details>` : ""; })()}
+    ${(() => { const c = last(v.checks.filter(k => k.type === "checksum")); return c?.output ? `<details><summary>Why the last run stopped: ${esc(c.checksum?.message || "")}</summary><pre>${esc(c.output)}</pre></details>` : ""; })()}
+    ${histLink(v, "checksum")}
+    <p class="sub">The first run records a fingerprint of every file; later runs compare. A file whose content changed while its size and date did not has been damaged silently. Edited files simply get a new fingerprint.</p>
+    <div class="lbl" style="margin-top:12px">Findings</div>${reasons("B")}</div>`;
+
+  // C
+  const row = (k, val) => val == null ? "" : `<dt>${k}</dt><dd>${val}</dd>`;
+  const C = `<div class="card"><div class="lbl">SMART</div>
+    <dl><dt>macOS status</dt><dd>${esc(r?.smart_status || "–")}</dd></dl>
+    ${sm?.available ? `<dl>${row("Overall", sm.passed == null ? null : sm.passed ? "passed" : "FAILING")}${row("Disk", esc([sm.model, sm.serial].filter(Boolean).join(" · ")) || null)}
+      ${row("Power-on hours", sm.power_on_hours != null ? num(sm.power_on_hours) + ` <span class="sub">(${(sm.power_on_hours / 8766).toFixed(1)} years)</span>` : null)}${row("Power cycles", num(sm.power_cycles) === "–" ? null : num(sm.power_cycles))}
+      ${row("Temperature", sm.temperature_c != null ? sm.temperature_c + " °C" : null)}${row("Reallocated sectors", sm.reallocated_sectors)}${row("Pending sectors", sm.pending_sectors)}
+      ${row("Uncorrectable sectors", sm.uncorrectable_sectors)}${row("Interface (CRC) errors", sm.crc_errors)}${row("Head load cycles", sm.load_cycles != null ? num(sm.load_cycles) : null)}
+      ${row("Start/stop count", sm.start_stops)}${row("SSD wear used", sm.percent_used != null ? sm.percent_used + " %" : null)}${row("SSD spare left", sm.available_spare_percent != null ? sm.available_spare_percent + " %" : null)}
+      ${row("Media errors", sm.media_errors)}${row("Data written", sm.data_written_bytes != null ? bytes(sm.data_written_bytes) : null)}${row("Unsafe shutdowns", sm.unsafe_shutdowns)}</dl>`
+      : `<p class="sub">${sm ? "Not available: " + esc(sm.reason) + "." : D.smartctl ? "Not read yet with smartmontools." : "Details need smartmontools (in Terminal: <span class='mono'>brew install smartmontools</span>), then Read again."} Most USB enclosures on macOS do not pass SMART through.</p>`}
+    <div class="lbl" style="margin-top:12px">Findings</div>${reasons("C")}</div>`;
+
+  // D
+  const lat = v.readings.filter(x => msPerOp(x.io) != null);
+  const D_ = `<div class="card"><div class="lbl">Over time</div>
+    <dl><dt>Age</dt><dd>${d.purchase_date ? `${years(daysSince(d.purchase_date)).toFixed(1)} years (bought ${day(d.purchase_date)})` : `unknown <a href="#/disk/${encodeURIComponent(id)}">set purchase date</a>`}</dd>
+      <dt>First seen</dt><dd>${day(d.first_seen)} · ${v.readings.length} readings</dd></dl>
+    ${lat.length ? `<details open><summary>Readings</summary><table><tr><th>Date</th><th class="r">Errors r/w</th><th class="r">Retries r/w</th><th class="r">ms/read</th><th class="r">Log</th></tr>${lat.slice(-12).reverse().map(x => `<tr><td>${day(x.read_at)}</td><td class="r">${x.io.read_errors}/${x.io.write_errors}</td><td class="r">${x.io.read_retries}/${x.io.write_retries}</td><td class="r">${msPerOp(x.io).toFixed(2)}</td><td class="r">${x.log ? x.log.count : "–"}</td></tr>`).join("")}</table></details>` : ""}
+    <div class="lbl" style="margin-top:12px">Things you noticed</div>
+    ${(d.symptoms || []).length ? `<table>${d.symptoms.map((s, i) => `<tr><td class="sub">${esc(s.date)}</td><td>${esc(s.text)}</td><td class="r">${btn("Remove", { act: "symptomDel", id, index: i })}</td></tr>`).join("")}</table>` : `<p class="sub">Nothing noted.</p>`}
+    <form data-form="symptom" data-id="${esc(id)}" class="btns"><input type="date" name="date" style="max-width:150px"><input type="text" name="text" placeholder="e.g. clicking noise, slow to mount, disconnected" style="flex:1;min-width:200px"><button ${BUSY ? "disabled" : ""}>Add</button></form>
+    <div class="lbl" style="margin-top:12px">Findings</div>${reasons("D")}</div>`;
+
+  return `<p class="sub"><a href="#/health">← Health</a> · <a href="#/disk/${encodeURIComponent(id)}">Drive details</a></p>
+    <div class="hd"><h2 style="margin:6px 0">${esc(d.label)}</h2>${verdictPill(vd)}</div>
+    <div class="cols">${A}${C}</div><div style="height:12px"></div><div class="cols">${B}${D_}</div>`;
+}
+
+
+// ---------- volume content ----------
+const KINDS = ["image", "raw", "video", "audio", "document", "sidecar", "other"];
+const kbar = kinds => { const tot = Object.values(kinds || {}).reduce((a, b) => a + b, 0) || 1;
+  return `<div class="kbar">${KINDS.filter(k => kinds?.[k]).map(k => `<i style="width:${kinds[k] / tot * 100}%;background:var(--k-${k})" title="${k}: ${bytes(kinds[k])}"></i>`).join("")}</div>`; };
+const legend = () => `<div class="legend">${KINDS.map(k => `<span><i style="background:var(--k-${k})"></i>${k}</span>`).join("")}</div>`;
+const mdate = t => t ? new Date(t * 1000).toLocaleDateString(undefined, { dateStyle: "medium" }) : "–";
+const segs = p => p ? p.split("/").map(encodeURIComponent).join("/") : "";
+const folderHref = (uuid, p) => `#/content/${uuid}${p ? "/f/" + segs(p) : ""}`;
+
+function fetchView(key, path, body) {
+  if (VIEW[key] === undefined) {
+    VIEW[key] = "loading";
+    api("GET", path, body).then(d => { VIEW[key] = d; }).catch(e => { VIEW[key] = { error: e.message }; }).then(render);
+  }
+  const v = VIEW[key];
+  return v === "loading" ? null : v;
+}
+const loadingOr = (v, fn) => v == null ? `<p class="sub">Loading…</p>` : v.error ? `<div class="msg">${esc(v.error)}</div>` : fn(v);
+
+function contentPage(h) {
+  const parts = h.replace(/^#\//, "").split("/");
+  if (parts[0] === "search") return searchPage(decodeURIComponent(parts.slice(1).join("/")));
+  if (parts.length === 1) return contentList();
+  const uuid = parts[1], c = CONTENT.find(x => x.volume.uuid === uuid);
+  if (!c) return `<p class="sub">Unknown volume.</p>`;
+  if (parts[2] === "scans") return scanHistory(c);
+  return volumePage(c, parts[2] === "f" ? parts.slice(3).map(decodeURIComponent).join("/") : "");
+}
+
+const searchBox = (q = "") => `<form data-form="search" class="btns" style="margin:12px 0"><input type="search" name="q" value="${esc(q)}" placeholder="Search file and folder names on all volumes"><button>Search</button></form>`;
+const changeText = s => s?.added ? `+${num(s.added.files)} · −${num(s.removed.files)} · ~${num(s.modified.files)}` : "first scan";
+/// "drive" for a single-volume drive, "drive/volume" otherwise.
+const volName = c => CONTENT.filter(x => x.volume.disk_id === c.volume.disk_id).length > 1 ? `${c.disk_label}/${c.volume.name}` : c.disk_label;
+const scanJob = uuid => D.jobs.find(j => j.type === "scan" && j.volume_uuid === uuid);
+
+function contentList() {
+  const row = (c, role) => {
+    const s = c.last_scan, job = scanJob(c.volume.uuid), uuid = c.volume.uuid;
+    return `<tr ${s ? `class="link" data-href="#/content/${uuid}"` : ""}>
+      <td style="padding-left:20px"><b>${esc(volName(c))}</b>${role ? ` <span class="sub">${role}</span>` : ""}${c.mount ? ` ${pill("ok", "connected")}` : ""}</td>
+      <td class="r num">${s ? num(s.files) : "–"}</td><td class="r num">${s ? bytes(s.bytes) : "–"}</td>
+      <td>${s ? kbar(Object.fromEntries(Object.entries(s.by_kind).map(([k, t]) => [k, t.bytes]))) : ""}</td>
+      <td class="sub">${s ? `${day(s.scanned_at)}${s.status !== "complete" ? " · " + esc(s.status) : ""}<br>${changeText(s)}` : "never scanned"}</td>
+      <td class="r" style="min-width:200px">${job ? jobBlock(job, null, true) + `<div class="btns" style="justify-content:flex-end">${btn("Stop", { act: "scanStop", uuid })}</div>`
+        : c.mount ? btn(s ? "Rescan" : "Scan", { act: "scan", uuid }, s ? "" : "primary") : ""}</td></tr>`;
+  };
+  // Grouped by backup: primary first, then its copies; volumes in no backup last.
+  const byUuid = Object.fromEntries(CONTENT.map(c => [c.volume.uuid, c])), placed = new Set();
+  const head = (title, sub) => `<tr><th colspan="6" style="padding-top:14px;color:var(--ink);font-size:13px">${title}${sub ? ` <span class="sub" style="font-weight:400">${sub}</span>` : ""}</th></tr>`;
+  let rows = Object.values(D.backups || {}).sort((a, b) => a.name.localeCompare(b.name)).map(b => {
+    const members = [[b.primary, "primary"]].concat(b.copies.map(u => [u, "copy"])).filter(([u]) => byUuid[u]);
+    members.forEach(([u]) => placed.add(u));
+    return head(`<a href="#/backups">${esc(b.name)}</a>`, "backup") + members.map(([u, r]) => row(byUuid[u], r)).join("");
+  }).join("");
+  const rest = CONTENT.filter(c => !placed.has(c.volume.uuid));
+  if (rest.length) rows += (placed.size ? head("Not in a backup") : "") + rest.map(c => row(c, "")).join("");
+  return `${searchBox()}
+    <div class="tw">${CONTENT.length ? `<table><tr><th>Drive / volume</th><th class="r">Files</th><th class="r">Size</th><th>Types</th><th>Last scan</th><th></th></tr>${rows}</table>`
+      : `<div class="empty">No volumes recorded yet: read a drive first.</div>`}</div>${legend()}
+    <p class="sub">A scan lists every file with size and date (files are not opened). Inside application libraries
+    (Photos, Aperture, Lightroom, Final Cut, iMovie) only the originals are listed; thumbnails, previews and caches are counted, not walked.
+    Hidden and system files are counted, not listed. Each scan is committed, so git keeps what changed.</p>`;
+}
+
+function volumePage(c, path) {
+  const uuid = c.volume.uuid, s = c.last_scan, job = scanJob(uuid);
+  const v = s ? fetchView("folder:" + uuid + ":" + path, `/api/volumes/${uuid}/folder/${segs(path)}`) : null;
+  const crumbs = [`<a href="${folderHref(uuid, "")}">${esc(c.volume.name)}</a>`].concat(path ? path.split("/").map((p, i, a) =>
+    i === a.length - 1 ? `<span>/ <b>${esc(p)}</b></span>` : `<a href="${folderHref(uuid, a.slice(0, i + 1).join("/"))}">/ ${esc(p)}</a>`) : []).join(" ");
+  const sk = s?.skipped || {};
+  const skipTxt = s ? [["system", "system"], ["ds_store", ".DS_Store"], ["apple_double", "._ files"], ["other_hidden", "other hidden"], ["links", "links"], ["library_other", "library items that are not originals"]]
+    .filter(([k]) => sk[k]?.files).map(([k, n]) => `${num(sk[k].files)} ${n}${sk[k].bytes ? " (" + bytes(sk[k].bytes) + ")" : ""}`).join(" · ") : "";
+  const top = !path && s ? `<div class="cols">
+      <div class="card"><div class="lbl">Last scan</div><dl>
+        <dt>Scanned</dt><dd>${when(s.scanned_at)} · ${dur(s.duration_s)}${s.status !== "complete" ? " · " + pill("warn", s.status) : ""}</dd>
+        <dt>Files</dt><dd>${num(s.files)} in ${num(s.folders)} folders · ${bytes(s.bytes)}</dd>
+        <dt>Not listed</dt><dd>${skipTxt || "nothing"}</dd>
+        <dt>Unreadable</dt><dd>${s.errors.length ? `<span class="warnt">${s.errors.length} folder(s)</span>` : "none"}</dd>
+        <dt>History</dt><dd><a href="#/content/${uuid}/scans">${c.scan_count} scan${c.scan_count === 1 ? "" : "s"} →</a></dd></dl>
+        ${s.errors.length ? `<details><summary>Unreadable folders</summary><pre>${esc(s.errors.join("\n"))}</pre></details>` : ""}</div>
+      <div class="card"><div class="lbl">Changed since the previous scan</div>${s.added ? ["added", "removed", "modified"].map(k =>
+        `<details><summary>${k}: ${num(s[k].files)} files · ${bytes(s[k].bytes)}</summary>${s[k].examples.length ? `<pre>${esc(s[k].examples.join("\n"))}${s[k].files > s[k].examples.length ? "\n…" : ""}</pre>` : ""}</details>`).join("")
+        : `<p class="sub">First scan of this volume.</p>`}
+        <div class="lbl" style="margin-top:12px">Types</div>${kbar(Object.fromEntries(Object.entries(s.by_kind).map(([k, t]) => [k, t.bytes])))}
+        <div class="sub">${KINDS.filter(k => s.by_kind[k]).map(k => `${k} ${num(s.by_kind[k].files)} · ${bytes(s.by_kind[k].bytes)}`).join("<br>")}</div></div></div>` : "";
+  const folder = v => {
+    const subs = v.subfolders.map(f => `<tr class="link" data-href="${folderHref(uuid, path ? path + "/" + f.name : f.name)}">
+      <td>📁 ${esc(f.name)}</td><td class="r num">${num(f.files)}</td><td class="r num">${bytes(f.bytes)}</td><td>${kbar(f.kinds)}</td><td class="sub">${mdate(f.newest)}</td></tr>`).join("");
+    const files = v.files.map(f => `<tr><td><span style="color:var(--k-${f.kind})">●</span> ${esc(f.name)}</td><td></td><td class="r num">${bytes(f.size)}</td><td class="sub">${f.kind}</td><td class="sub">${mdate(f.mtime)}</td></tr>`).join("");
+    return `<div class="tw"><table><tr><th>${num(v.folder.files)} files · ${bytes(v.folder.bytes)}</th><th class="r">Files</th><th class="r">Size</th><th>Types</th><th>Newest</th></tr>${subs}${files}</table>
+      ${v.files_direct > v.files_shown ? `<div class="empty">Showing the first ${num(v.files_shown)} of ${num(v.files_direct)} files in this folder.</div>` : ""}</div>`;
+  };
+  return `<p class="sub"><a href="#/content">← Volume content</a></p>
+    <div class="hd"><h2 style="margin:6px 0">${esc(volName(c))}</h2>
+      <div class="btns">${job ? btn("Stop scan", { act: "scanStop", uuid }) : c.mount ? btn("Rescan", { act: "scan", uuid }) : `<span class="sub">connect to rescan</span>`}</div></div>
+    ${job ? `<div class="job">${jobBlock(job, null, true)}</div>` : ""}
+    ${!s ? `<div class="card empty">Not scanned yet.</div>` : `${top}<h2>Folders</h2><div class="crumbs">${crumbs}</div>${loadingOr(v, folder)}
+      ${!path ? `<details style="margin-top:14px"><summary>Largest files</summary>${loadingOr(fetchView("largest:" + uuid, `/api/volumes/${uuid}/largest`), l =>
+        `<div class="tw"><table>${l.map(f => `<tr><td>${esc(f.path)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td></tr>`).join("")}</table></div>`)}</details>` : ""}`}`;
+}
+
+function scanHistory(c) {
+  const uuid = c.volume.uuid, v = fetchView("scans:" + uuid, `/api/volumes/${uuid}/scans`);
+  const mac = uuid.startsWith("MAC-");
+  return `<p class="sub">${mac ? `<a href="#/folders">← Mac folders</a> · <a href="#/folders/${encodeURIComponent(uuid)}">${esc(c.volume.name)}</a>`
+    : `<a href="#/content">← Volume content</a> · <a href="#/content/${uuid}">${esc(volName(c))}</a>`}</p>
+    <h2 style="margin:6px 0 12px">Content scans · ${esc(c.volume.name)}</h2>${loadingOr(v, list => `<div class="tw"><table>
+      <tr><th>Date</th><th>Result</th><th class="r">Files</th><th class="r">Size</th><th>Changes</th><th class="r">Took</th></tr>
+      ${list.slice().reverse().map(s => `<tr><td>${when(s.scanned_at)}<div class="sub mono">${esc(s.device)}</div></td><td>${statusPill(s)}${s.message ? `<div class="sub">${esc(s.message)}</div>` : ""}</td>
+        <td class="r num">${num(s.files)}</td><td class="r num">${bytes(s.bytes)}</td><td class="sub">${s.added ? `+${num(s.added.files)} (${bytes(s.added.bytes)}) · −${num(s.removed.files)} (${bytes(s.removed.bytes)}) · ~${num(s.modified.files)}` : "–"}</td>
+        <td class="r sub">${dur(s.duration_s)}</td></tr>`).join("")}</table></div>`)}
+    <p class="sub">The full list of changed files for any scan is in git history (data/files/).</p>`;
+}
+
+function searchPage(q) {
+  const v = q ? fetchView("search:" + q, `/api/search/${encodeURIComponent(q)}`) : { results: [], total: 0 };
+  return `${searchBox(q)}${loadingOr(v, r => `<p class="sub">${num(r.total)} match${r.total === 1 ? "" : "es"}${r.total > r.results.length ? `, first ${r.results.length} shown` : ""}</p>
+    ${r.results.length ? `<div class="tw"><table><tr><th>File</th><th>Volume</th><th class="r">Size</th><th>Date</th></tr>${r.results.map(f => {
+      const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
+      return `<tr class="link" data-href="${folderHref(f.volume, dir)}"><td>${esc(f.name)}<div class="sub">${esc(dir || "/")}</div></td><td class="sub">${esc(f.disk)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td></tr>`; }).join("")}</table></div>` : ""}`)}`;
+}
+
+
+// ---------- backups ----------
+function copyVerdict(c) {
+  if (!c) return { cls: "", text: "not compared: scan both volumes" };
+  if (c.content_differs?.files) return { cls: "bad", text: `${num(c.content_differs.files)} files have the same name, size and date but different content (checksums)` };
+  if (c.only_primary.files) return { cls: "bad", text: `Incomplete: ${num(c.only_primary.files)} files (${bytes(c.only_primary.bytes)}) missing on the copy` };
+  if (c.different.files) return { cls: "warn", text: `${num(c.different.files)} files differ (size or date)` };
+  if (c.moved.files) return { cls: "warn", text: `Complete, but ${num(c.moved.files)} files are in other folders` };
+  const ver = c.verified && c.verified.files === c.identical.files && c.identical.files ? ", verified by checksums" : "";
+  return { cls: "ok", text: (c.only_copy.files ? `Identical (copy has ${num(c.only_copy.files)} extra files)` : "Identical copy") + ver };
+}
+const tallyTxt = t => `${num(t.files)} · ${bytes(t.bytes)}`;
+
+function backupsPage(h) {
+  const B = fetchView("backups", "/api/backups");
+  const parts = h.replace(/^#\//, "").split("/");
+  if (parts.length >= 3) return loadingOr(B, b => compareView(b, decodeURIComponent(parts[1]), decodeURIComponent(parts[2])));
+  return loadingOr(B, b => {
+    const cards = b.backups.map(x => `<div class="card" style="margin-bottom:12px"><div class="hd">
+        <form data-form="rename" data-id="${esc(x.backup.id)}" class="btns" style="margin:0;flex:1"><input type="text" name="name" value="${esc(x.backup.name)}" style="font-size:16px;font-weight:600;max-width:360px" aria-label="Backup name"><button ${BUSY ? "disabled" : ""}>Rename</button></form>
+        ${btn("Remove", { act: "backupDel", id: x.backup.id, name: x.backup.name }, "danger")}</div>
+      <div class="sub">Primary: <b>${esc(x.primary.label)}</b> · scanned ${day(x.primary.scanned)}</div>
+      ${x.copies.length ? "" : `<p class="sub">No copy yet: mark a volume as its copy on the Drives page, or below.</p>`}
+      <table style="margin-top:8px">${x.copies.map(c => { const v = copyVerdict(c.comparison), m = c.comparison;
+        const gap = x.primary.scanned && c.volume.scanned ? Math.abs(new Date(x.primary.scanned) - new Date(c.volume.scanned)) / DAY : 0;
+        return `<tr class="${m ? "link" : ""}" ${m ? `data-href="#/backups/${encodeURIComponent(x.backup.id)}/${encodeURIComponent(c.volume.uuid)}"` : ""}>
+          <td>Copy: <b>${esc(c.volume.label)}</b><div class="sub">scanned ${day(c.volume.scanned)}${gap > 30 ? ` · <span class="warnt">${Math.round(gap)} days apart from the primary's scan</span>` : ""}</div></td>
+          <td>${pill(v.cls, v.text)}${m ? `<div class="sub">identical ${tallyTxt(m.identical)}${m.moved.files ? " · moved " + tallyTxt(m.moved) : ""}${m.only_copy.files ? " · only on copy " + tallyTxt(m.only_copy) : ""}</div>` : ""}</td>
+          <td class="r">${m ? "Compare →" : ""}</td></tr>`; }).join("")}</table></div>`).join("");
+    const label = Object.fromEntries(b.volumes.map(v => [v.uuid, v.label]));
+    const sugg = b.suggestions.map(x => `<tr><td><b>${esc(label[x.primary])}</b> → ${esc(label[x.copy])}<div class="sub">${esc(x.reason)}</div></td>
+      <td class="r">${btn("Create backup", { act: "backupSuggest", primary: x.primary, copy: x.copy, name: (label[x.primary] || "").split("/").pop() }, "primary")}</td></tr>`).join("");
+    const free = b.volumes.filter(v => !v.backup);
+    return `${b.backups.length ? cards : `<div class="card empty">No backups defined yet.</div>`}
+      ${sugg ? `<h2>Suggested</h2><div class="tw"><table>${sugg}</table></div>` : ""}
+      <h2>New backup</h2>
+      ${free.length >= 2 ? `<div class="card"><form data-form="backup"><dl>
+        <dt>Name</dt><dd><input type="text" name="name" placeholder="e.g. Ansel Adams archive"></dd>
+        <dt>Primary</dt><dd><select name="primary">${free.map(v => `<option value="${esc(v.uuid)}">${esc(v.label)}</option>`).join("")}</select></dd>
+        <dt>Copies</dt><dd>${free.map(v => `<label style="display:block"><input type="checkbox" name="copy" value="${esc(v.uuid)}"> ${esc(v.label)}${v.scanned ? "" : ` <span class="sub">(not scanned)</span>`}</label>`).join("")}</dd>
+        <dt></dt><dd><button class="primary" ${BUSY ? "disabled" : ""}>Create</button></dd></dl></form></div>`
+        : `<p class="sub">Read at least two drives that are not yet in a backup.</p>`}
+      <p class="sub">A copy is compared file by file with its primary (path, size and date, from the last scans). Moved = same name, size and date in another folder.</p>`;
+  });
+}
+
+/// FreeFileSync jobs for one copy: what each is for, what it does, and buttons to open it.
+function syncJobs(id, copy, vol) {
+  const url = `/api/backups/${encodeURIComponent(id)}/jobs/${encodeURIComponent(copy)}`;
+  return `<h2>FreeFileSync jobs</h2>${loadingOr(fetchView(`syncjobs:${id}:${copy}`, url), v => {
+    if (!v.jobs.length) return `<p class="sub">No job needed: the copy has everything the primary has.</p>`;
+    let free = v.free_bytes;
+    return `<p class="sub">Open a job and FreeFileSync compares the two drives and lists every action. <b>Nothing is copied or deleted until you press Synchronize there.</b> Run them in this order, then rescan the copy.
+      FreeFileSync will probably warn that the folders are "significantly different": that is expected, because a job contains only the files that differ. Check that the two drives are the right ones and go on.</p>
+    ${v.blocked ? `<p class="warnt">${esc(v.blocked)}</p>` : `<p class="sub">From <span class="mono">${esc(v.from)}</span> to <span class="mono">${esc(v.to)}</span>.</p>`}
+    ${v.jobs.map((j, n) => {
+      const before = free; if (free != null) free -= j.bytes;
+      const tight = before != null && j.bytes > before * 0.9;
+      const go = (label, reveal, cls) => btn(label, { act: "syncJob", url, kind: j.kind, reveal }, cls).replace("<button", v.blocked ? "<button disabled" : "<button");
+      return `<div class="card" style="margin-bottom:12px"><div class="hd"><b>${n + 1}. ${esc(j.title)}</b><span class="num">${num(j.files)} files · ${bytes(j.bytes)}</span></div>
+        <p style="margin:6px 0">${esc(j.intent)}</p>
+        <ul class="reasons">${j.effects.map(x => `<li>${esc(x)}</li>`).join("")}${j.warnings.map(x => `<li class="warnt">${esc(x)}</li>`).join("")}
+          ${before != null ? `<li class="${j.bytes > before ? "badt" : tight ? "warnt" : "sub"}">Needs ${bytes(j.bytes)}; ${bytes(before)} free on the copy${n ? " after the jobs above" : ""}${v.free_is_live ? "" : " (at its last reading)"}.${j.bytes > before ? " It does not fit." : tight ? " Tight." : ""}</li>` : ""}</ul>
+        <details style="margin:6px 0"><summary>Where (largest folders)</summary><table>${j.places.map(x => `<tr><td>${esc(x.path || "(top of the drive)")}</td><td class="r num">${num(x.files)} files</td><td class="r num">${bytes(x.bytes)}</td></tr>`).join("")}</table></details>
+        <div class="btns">${go("Open in FreeFileSync", "", "primary")}${go("Show job file", "1", "")}</div></div>`; }).join("")}`; })}`;
+}
+
+function compareView(b, id, copy) {
+  const x = b.backups.find(y => y.backup.id === id), c = x?.copies.find(y => y.volume.uuid === copy);
+  if (!c) return `<p class="sub">Unknown backup.</p>`;
+  const m = fetchView(`compare:${id}:${copy}`, `/api/backups/${encodeURIComponent(id)}/compare/${encodeURIComponent(copy)}`);
+  return `<p class="sub"><a href="#/backups">← Backups</a></p>
+    <h2 style="margin:6px 0">${esc(x.backup.name)}</h2>
+    <div class="sub">${esc(x.primary.label)} (scanned ${day(x.primary.scanned)}) → ${esc(c.volume.label)} (scanned ${day(c.volume.scanned)})</div>
+    ${loadingOr(m, m => { const v = copyVerdict(m);
+      if (m.content_differs) m.content_differs.files = m.content_differs.files || 0;
+      const catsAll = [["content_differs", "Same name, size, date but different content", "bad"]];
+      const cats = [["identical", "Identical", "ok"], ["only_primary", "Missing on the copy", "bad"], ["different", "Different size or date", "warn"], ["moved", "In another folder on the copy", "warn"], ["only_copy", "Only on the copy", ""]];
+      const list = (k, rows) => rows.length ? `<details><summary>${cats.concat(catsAll).find(c => c[0] === k)[1]}: ${num(m[k].files)} files${m[k].files > rows.length ? ` (first ${rows.length} shown)` : ""}</summary><div class="tw"><table>${rows.map(f =>
+        `<tr><td>${esc(f.path)}${f.other_path ? `<div class="sub">→ ${esc(f.other_path)}</div>` : ""}</td><td class="r num">${bytes(f.size)}${f.other_size != null ? `<div class="sub">copy ${bytes(f.other_size)}</div>` : ""}</td>
+          <td class="sub">${mdate(f.mtime)}${f.other_mtime != null ? `<br>copy ${mdate(f.other_mtime)}` : ""}</td></tr>`).join("")}</table></div></details>` : "";
+      return `<p>${pill(v.cls, v.text)}</p>
+      <p class="sub">${m.verified ? `Checksums: ${tallyTxt(m.verified)} verified identical${m.content_differs?.files ? `, <span class="badt">${tallyTxt(m.content_differs)} with different content</span>` : ""}${m.unverified?.files ? `, ${tallyTxt(m.unverified)} not yet fingerprinted on both drives` : ""}.`
+        : "Checksums: run them on both volumes (Health) to verify the copy by content, not just name, size and date."}</p>
+      <div class="tw"><table><tr><th></th>${cats.map(c => `<th class="r">${c[1]}</th>`).join("")}</tr>
+        <tr><td><b>Whole volume</b></td>${cats.map(c => `<td class="r num ${m[c[0]].files && c[2] === "bad" ? "badt" : m[c[0]].files && c[2] === "warn" ? "warnt" : ""}">${m[c[0]].files ? tallyTxt(m[c[0]]) : "–"}</td>`).join("")}</tr>
+        ${m.folders.map(f => `<tr><td>${esc(f.name || "(root files)")}</td>${cats.map(c => `<td class="r num ${f[c[0]].files && c[2] === "bad" ? "badt" : f[c[0]].files && c[2] === "warn" ? "warnt" : "sub"}">${f[c[0]].files ? tallyTxt(f[c[0]]) : "–"}</td>`).join("")}</tr>`).join("")}</table></div>
+      ${syncJobs(id, copy, c.volume)}
+      <h2>Files</h2>${["content_differs", "only_primary", "different", "moved", "only_copy"].map(k => list(k, m.examples[k] || [])).join("") || `<p class="sub">Nothing to list: the copy is identical.</p>`}`; })}`;
+}
+
+// ---------- super drive ----------
+const superFilterBar = buckets => `<div class="btns" style="margin:0 0 10px">${[["all", `All · ${num(buckets.reduce((a, b) => a + b.files, 0))}`]].concat(buckets.map(b =>
+  [b.copies, `${b.copies === "1" ? "Only one copy" : b.copies + " copies"} · ${num(b.files)}`])).map(([k, t]) =>
+  btn(t, { act: "superFilter", copies: k }, SUPER_FILTER === k ? (k === "1" ? "danger primary" : "primary") : "")).join("")}</div>`;
+const superSearchBox = (q = "") => `<form data-form="supersearch" class="btns" style="margin:12px 0"><input type="search" name="q" value="${esc(q)}" placeholder="Search the super drive: words in the path, e.g. 2019 .cr2"><button>Search</button>${q ? `<a href="#/super">Clear</a>` : ""}</form>`;
+const copiesPill = n => n <= 1 ? pill("bad", "1 copy") : pill("ok", `${n} copies`);
+const superHref = p => `#/super${p ? "/f/" + segs(p) : ""}`;
+function superFileCells(f) {
+  const vers = new Set(f.holders.map(x => x.size + ":" + x.mtime)).size;
+  return `${esc(f.name)} ${copiesPill(f.copies)}${vers > 1 ? ` ${pill("warn", "versions differ")}` : ""}
+    <div class="sub">${f.holders.map(x => `${esc(x.label)}${x.physical ? `: ${esc(x.physical)}` : ""}${vers > 1 ? ` (${bytes(x.size)}, ${mdate(x.mtime)})` : ""}`).join(" · ")}${f.elsewhere.length ? `<br>also: ${f.elsewhere.map(esc).join(" · ")}` : ""}</div>`;
+}
+
+function superSearchPage(q) {
+  const v = fetchView(`supersearch:${SUPER_FILTER}:${q}`, "/api/super/search", { q, copies: SUPER_FILTER });
+  return `${superSearchBox(q)}${loadingOr(v, r => `${superFilterBar(r.buckets)}
+    <p class="sub">${num(r.total)} file${r.total === 1 ? "" : "s"} · ${bytes(r.bytes)}${r.total > r.results.length ? ` · first ${r.results.length} shown` : ""}</p>
+    ${r.results.length ? `<div class="tw"><table><tr><th>File</th><th>Folder</th><th class="r">Size</th><th>Date</th></tr>${r.results.map(f => {
+      const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
+      return `<tr><td>${superFileCells(f)}</td><td class="sub"><a href="${superHref(dir)}">${esc(dir || "/")}</a></td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td></tr>`; }).join("")}</table></div>` : ""}`)}`;
+}
+
+function superPage(h) {
+  if (h.startsWith("#/super/search/")) return superSearchPage(decodeURIComponent(h.slice(15)));
+  const path = h.startsWith("#/super/f/") ? h.slice(10).split("/").map(decodeURIComponent).join("/") : "";
+  const v = fetchView(`super:${SUPER_FILTER}:${path}`, `/api/super/folder/${segs(path)}`, { copies: SUPER_FILTER });
+  const href = superHref;
+  const inUnsorted = p => p === "Unsorted" || p.startsWith("Unsorted/");
+  const dropAttr = p => ARRANGE && !inUnsorted(p) ? ` data-drop="${esc(p || "/")}"` : "";
+  const crumbs = [`<a href="${href("")}"${dropAttr("")}>Super drive</a>`].concat(path ? path.split("/").map((p, i, a) =>
+    i === a.length - 1 ? `<span>/ <b>${esc(p)}</b></span>` : `<a href="${href(a.slice(0, i + 1).join("/"))}"${dropAttr(a.slice(0, i + 1).join("/"))}>/ ${esc(p)}</a>`) : []).join(" ");
+  const L = ARRANGE ? fetchView("layout", "/api/layout") : null;
+  const pendingNew = PENDING.filter(p => p.op.op === "mkdir").map(p => p.op.path);
+  // Suggestions for Move…: your folders, pending new ones, and every folder seen in the Super drive (not Unsorted).
+  const seen = [];
+  for (const [k, val] of Object.entries(VIEW)) {
+    if (!k.startsWith("super:") || !val || !val.subfolders) continue;
+    const base = val.path || "";
+    if (base && !inUnsorted(base)) seen.push(base);
+    for (const f of val.subfolders) { const full = base ? base + "/" + f.name : f.name; if (!inUnsorted(full)) seen.push(full); }
+  }
+  const targets = [""].concat([...new Set((L?.folders || []).concat(pendingNew, seen))].sort());
+  const item = (f, full) => f.kind === "user" ? { kind: "user", path: full, placementId: f.placement_id || "" }
+    : f.source != null ? { kind: "src", source: f.source, volume: f.source_volume || "", path: full, placementId: f.placement_id || "", sources: f.sources || null } : null;
+  const mover = (it, key) => MOVING !== key ? "" : `<tr><td colspan="9" style="background:var(--bg)"><form data-form="moveto" data-item="${esc(JSON.stringify(it))}" class="btns" style="margin:0">
+      Move <b>${esc(it.source === "" ? "the loose files" : key.split("/").pop())}</b> to
+      <input type="text" name="to" list="layout-targets" placeholder="folder path, empty = top level" style="max-width:320px" autofocus>
+      <datalist id="layout-targets">${targets.filter(t => t && (it.kind !== "user" || !(t === it.path || t.startsWith(it.path + "/")))).map(t => `<option value="${esc(t)}">`).join("")}</datalist>
+      ${it.kind === "user" ? "" : `<label><input type="checkbox" name="merge" value="1"> merge its contents into that folder</label>`}
+      <button class="primary">Move</button> ${btn("Cancel", { act: "moveOpen", key })}</form></td></tr>`;
+  const cur = v => v && v.folder;
+  const sortHead = (k, t, right) => `<th${right ? ' class="r"' : ""}><a href="#" data-act="superSort" data-key="${k}" title="Sort by ${t.toLowerCase()}" style="color:inherit">${t}${SUPER_SORT.key === k ? (SUPER_SORT.dir > 0 ? " ▲" : " ▼") : ""}</a></th>`;
+  const pendingMark = full => {
+    const out = PENDING.filter(p => p.path === full), into = PENDING.filter(p => p.target != null && p.target === full);
+    return out.length ? (out[out.length - 1].target != null ? `→ ${describeTarget(out[out.length - 1].target)} · pending` : `${out[out.length - 1].op.op === "rmdir" ? "delete" : "unmap"} · pending`)
+      : into.length ? `+${into.length} pending` : "";
+  };
+  // Folder rows, with folders opened in place (▾) shown below their row, indented.
+  const rows = (v, base, depth) => sortRows(v.subfolders).map(f => {
+    const full = base ? base + "/" + f.name : f.name, it = ARRANGE ? item(f, full) : null, open = EXPANDED.has(full);
+    const icon = f.kind === "user" ? "🗂️" : f.name === "Unsorted" && !base ? "📥" : "📁";
+    let children = "";
+    if (open) {
+      const cv = fetchView(`super:${SUPER_FILTER}:${full}`, `/api/super/folder/${segs(full)}`, { copies: SUPER_FILTER });
+      children = cv == null ? `<tr><td colspan="9" class="sub" style="padding-left:${(depth + 1) * 22 + 28}px">Loading…</td></tr>`
+        : cv.error ? "" : rows(cv, full, depth + 1) + looseRows(cv, full, depth + 1)
+          + (cv.files_direct && !(full === "Unsorted" && cv.loose) ? `<tr><td colspan="9" class="sub" style="padding-left:${(depth + 1) * 22 + 28}px">${num(cv.files_direct)} file${cv.files_direct === 1 ? "" : "s"} directly in ${esc(f.name)} · <a href="${href(full)}">open</a></td></tr>` : "");
+    }
+    const unsortedDrop = ARRANGE && !base && f.name === "Unsorted" ? ` data-drop="#unsorted"` : "";
+    return `<tr class="link" data-href="${href(full)}"${it ? ` draggable="true" data-drag="${esc(JSON.stringify(it))}"` : ""}${dropAttr(full)}${unsortedDrop}>
+      <td style="padding-left:${depth * 22 + 10}px">${f.subfolders_hint === false ? "" : `<button class="mini" data-act="expand" data-path="${esc(full)}" title="${open ? "Close" : "Open here"}" style="border:0;background:none;padding:0 4px;margin:0;cursor:pointer">${open ? "▾" : "▸"}</button>`}${icon} ${esc(f.name)}${ARRANGE && f.placement_id ? ` <span class="sub">from ${esc(f.source || "(loose files)")}</span>` : ""}${ARRANGE && f.sources?.length > 1 ? ` <span class="sub" title="${esc(f.sources.map(x => x[0]).join("\n"))}">from ${f.sources.length} drive folders</span>` : ""}${it && f.kind === "unsorted" ? ` ${btn("Map here", { act: "mapHere", item: JSON.stringify(it) }, "mini")}` : ""}${it ? ` ${btn("Move…", { act: "moveOpen", key: full })}` : ""}${ARRANGE && f.kind === "user" ? ` ${btn("Delete", { act: "layoutDel", path: full }, "danger mini")}` : ""}${(m => m ? ` <span class="pill" style="background:var(--wab);color:var(--wa)">${esc(m)}</span>` : "")(pendingMark(full))}</td><td class="r num">${num(f.files)}</td><td class="r num">${bytes(f.bytes)}</td>
+      ${[0, 1, 2].map(b => `<td class="r num ${f.bucket_files[b] ? (b === 0 ? "badt" : "") : "sub"}">${f.bucket_files[b] ? `${num(f.bucket_files[b])}<div class="sub">${bytes(f.bucket_bytes[b])}</div>` : "–"}</td>`).join("")}<td class="r num">${f.volumes}</td><td class="sub">${mdate(f.newest)}</td></tr>${it ? mover(it, full) : ""}${children}`; }).join("");
+  // In Unsorted: the loose files at the top of each drive, placeable like a folder.
+  const looseRows = (v, base, depth) => base !== "Unsorted" || !v.loose ? "" : v.loose.map(x => {
+    const key = "Unsorted/#loose/" + x.volume, it = ARRANGE ? { kind: "src", source: "", volume: x.volume, path: key } : null;
+    return `<tr${it ? ` draggable="true" data-drag="${esc(JSON.stringify(it))}"` : ""}><td style="padding-left:${depth * 22 + 28}px">📄 Loose files at the top of ${esc(x.label)}${it ? ` ${btn("Map here", { act: "mapHere", item: JSON.stringify(it) }, "mini")} ${btn("Move…", { act: "moveOpen", key })}` : ""}</td>
+      <td class="r num">${num(x.files)}</td><td class="r num">${bytes(x.bytes)}</td><td colspan="5"></td></tr>${it ? mover(it, key) : ""}`; }).join("");
+  const arrangeBar = v => !ARRANGE ? "" : `<div class="job" style="margin:0 0 10px">
+      <div class="hd"><b>Arrange your Super drive</b><span class="sub">Drag folders onto folders or onto the path above, or use Move…; drop a placed folder on 📥 Unsorted to unmap it; <b>Map here</b> keeps an unplaced folder where it is on the drive. Changes wait in the bar at the bottom until you apply them. Hold ⌥ Option while dropping to merge a folder into the target. Nothing on the drives changes.</span></div>
+      ${inUnsorted(path) ? `<p class="sub">This is unsorted content: move its folders into your own folders.</p>` : `<form data-form="mkdir" data-base="${esc(path)}" class="btns" style="margin:6px 0 0"><input type="text" name="name" placeholder="New folder${path ? " in " + esc(path) : ""}" style="max-width:260px"><button>Create folder</button></form>`}
+      ${cur(v)?.kind === "user" ? `<form data-form="renamedir" data-path="${esc(path)}" class="btns" style="margin:6px 0 0"><input type="text" name="name" value="${esc(path.split("/").pop())}" style="max-width:260px"><button>Rename</button>${btn("Delete folder", { act: "layoutDel", path }, "danger")}</form>` : ""}
+      ${cur(v)?.placement_id ? `<p class="sub" style="margin:6px 0 0">Shows <b>${esc(cur(v).source)}</b> from ${cur(v).source_volume ? esc(D.volume_labels?.[cur(v).source_volume] || "one volume") : "every volume"}. ${btn("Remove placement (back to Unsorted)", { act: "layout", op: JSON.stringify({ op: "unplace", id: cur(v).placement_id }), text: `${cur(v).source || "Loose files"} back to Unsorted`, path })}</p>` : ""}
+      ${L && (L.placements?.length || L.folders?.length) ? `<div class="btns" style="margin:6px 0 0">${L.placements?.length ? btn(`Remove all ${L.placements.length} mappings`, { act: "layoutClear", scope: "mappings" }, "danger") : ""}${btn("Reset everything", { act: "layoutClear", scope: "all" }, "danger")}</div>` : ""}
+      ${L && L.placements?.length ? `<details style="margin-top:6px"><summary>All placements (${L.placements.length})</summary><table>${L.placements.map(x => `<tr><td class="mono" style="font-size:12px">${esc(x.placement.source)}${x.volume_label ? ` <span class="sub">(${esc(x.volume_label)})</span>` : ""}</td>
+        <td>→ ${esc(x.placement.target || "(top level)")}${x.placement.merge ? " (merged)" : ""}</td><td class="r">${btn("Remove", { act: "layout", op: JSON.stringify({ op: "unplace", id: x.placement.id }), text: `${x.placement.source || x.placement.name || "Loose files"} back to Unsorted` })}</td></tr>`).join("")}</table></details>` : ""}</div>`;
+  return loadingOr(v, v => `${!path ? `<div class="cols" style="margin-top:14px">
+      <div class="card"><div class="lbl">Copies of each file, anywhere</div><table>${v.distribution.map(d => `<tr><td>${d.copies === "1" ? `<b class="badt">Only one copy</b>` : d.copies + " copies"}</td><td class="r num">${num(d.files)} files</td><td class="r num">${bytes(d.bytes)}</td></tr>`).join("")}</table>
+        <p class="sub">Copies = the number of different drives holding the file: same file name, in a folder with the same name, same size and date. Duplicates on the same drive are ignored.</p></div>
+      <div class="card"><div class="lbl">Volumes merged</div><table>${v.volumes.map(x => `<tr><td>${esc(x.label)}</td><td class="r num">${num(x.files)} files</td></tr>`).join("")}</table></div></div>` : ""}
+    <div class="hd"><h2>Folders</h2>${btn(ARRANGE ? "Done arranging" : "Arrange…", { act: "arrange" }, ARRANGE ? "primary" : "")}</div>${superSearchBox()}<div class="crumbs">${crumbs}</div>${arrangeBar(v)}${superFilterBar(v.buckets)}
+    <div class="tw"><table><tr><th><a href="#" data-act="superSort" data-key="name" title="Sort by name">Name${SUPER_SORT.key === "name" ? (SUPER_SORT.dir > 0 ? " ▲" : " ▼") : ""}</a> <span class="sub" style="font-weight:400">· ${num(v.folder.files)} ${SUPER_FILTER === "all" ? "files" : `files with ${SUPER_FILTER === "1" ? "only one copy" : SUPER_FILTER + " copies"}`} · ${bytes(v.folder.bytes)}</span></th>${[["files", "Files", 1], ["bytes", "Size", 1], ["one", "Only one copy", 1], ["two", "2 copies", 1], ["three", "3+ copies", 1], ["volumes", "Volumes", 1], ["newest", "Newest", 0]]
+        .map(([k, t, right]) => sortHead(k, t, right)).join("")}</tr>
+      ${rows(v, path, 0)}${looseRows(v, path, 0)}
+      ${sortRows(v.files).map(f => {
+        return `<tr><td>${superFileCells(f)}</td>
+          <td></td><td class="r num">${bytes(f.size)}</td>${[1, 2, 3].map(n => `<td class="r num ${n === 1 ? "badt" : ""}">${Math.min(f.copies, 3) === n ? "●" : ""}</td>`).join("")}<td class="r num">${f.holders.length}</td><td class="sub">${mdate(f.mtime)}</td></tr>`; }).join("")}</table>
+      ${v.files_direct > v.files.length ? `<div class="empty">Showing the first ${num(v.files.length)} of ${num(v.files_direct)} files.</div>` : ""}</div>
+    <p class="sub">Every scanned volume and Mac folder merged into one tree. Use <b>Arrange…</b> to give it your own folder structure: 🗂️ your folders, 📁 folders from the drives, 📥 what is not placed yet.</p>`);
+}
+
+
+// ---------- Mac folders ----------
+function folderVerdict(st) {
+  if (!st) return { cls: "", text: "not scanned" };
+  if (!st.files.files) return { cls: "", text: "empty" };
+  if (st.not_backed.files) return { cls: "bad", text: `${num(st.not_backed.files)} files (${bytes(st.not_backed.bytes)}) have no copy on a drive` };
+  return { cls: "ok", text: "Every file has a copy on a drive" };
+}
+const driveList = st => Object.entries(st?.drives || {}).sort((a, b) => b[1] - a[1]).map(([d, n]) => `${esc(d)} (${num(n)})`).join(" · ");
+
+function foldersPage(h) {
+  const parts = h.replace(/^#\//, "").split("/");
+  if (parts[1]) {
+    const f = FOLDERS.find(x => x.folder.id === decodeURIComponent(parts[1]));
+    if (!f) return `<p class="sub">Unknown folder.</p>`;
+    return parts[2] === "scans" ? scanHistory({ volume: { uuid: f.folder.id, name: f.folder.name }, disk_label: f.folder.machine, scan_count: f.scan_count }) : folderDetail(f);
+  }
+  const groups = {};
+  for (const f of FOLDERS) (groups[`${f.folder.machine} · ${f.folder.user}`] ||= []).push(f);
+  const rows = Object.entries(groups).map(([g, list]) => `<tr><th colspan="5" style="padding-top:14px;color:var(--ink);font-size:13px">${esc(g)}${list[0].here ? ` <span class="sub" style="font-weight:400">this Mac</span>` : ` <span class="sub" style="font-weight:400">another Mac or account: view only</span>`}</th></tr>` +
+    list.map(f => { const s = f.last_scan, st = f.status, v = folderVerdict(st), job = scanJob(f.folder.id), id = f.folder.id;
+      return `<tr ${s ? `class="link" data-href="#/folders/${encodeURIComponent(id)}"` : ""}><td style="padding-left:20px"><b>${esc(f.folder.name)}</b><div class="sub mono">${esc(f.folder.path)}</div></td>
+        <td class="r num">${s ? `${num(s.files)}<div class="sub">${bytes(s.bytes)}</div>` : "–"}</td>
+        <td>${pill(v.cls, v.text)}${st?.backed.files ? `<div class="sub">copies on: ${driveList(st)}</div>` : ""}</td>
+        <td class="sub">${s ? day(s.scanned_at) : "never scanned"}</td>
+        <td class="r" style="min-width:200px">${job ? jobBlock(job, null, true) + `<div class="btns" style="justify-content:flex-end">${btn("Stop", { act: "scanStop", uuid: id })}</div>`
+          : `<div class="btns" style="justify-content:flex-end">${f.here ? btn(s ? "Rescan" : "Scan", { act: "scan", uuid: id }, s ? "" : "primary") : ""}${btn("Remove", { act: "folderRemove", id, name: f.folder.name }, "danger")}</div>`}</td></tr>`; }).join("")).join("");
+  return `<div class="btns" style="margin:14px 0">${btn("Add folders…", { act: "folderAdd" }, "primary")}<span class="sub">Folders on this Mac that should be backed up.</span></div>
+    <div class="tw">${FOLDERS.length ? `<table><tr><th>Folder</th><th class="r">Files</th><th>Backup</th><th>Last scan</th><th></th></tr>${rows}</table>` : `<div class="empty">No folders yet.</div>`}</div>
+    <p class="sub">A file counts as backed up when a drive has it with the same name, in a folder with the same name, with the same size and date
+    (so a folder "Trip" matches e.g. PHOTOS/Trip on a drive). Rescan the drives and the folder before deciding to remove it from the Mac.
+    The list is kept in git, so other accounts and Macs see it; a folder can be scanned only from its own Mac and account.</p>`;
+}
+
+function folderDetail(f) {
+  const id = f.folder.id, s = f.last_scan, job = scanJob(id);
+  const st = s ? fetchView("folderstatus:" + id, `/api/folders/${encodeURIComponent(id)}/status`) : null;
+  return `<p class="sub"><a href="#/folders">← Mac folders</a></p>
+    <div class="hd"><h2 style="margin:6px 0">${esc(f.folder.name)}</h2><div class="btns">${job ? btn("Stop scan", { act: "scanStop", uuid: id }) : f.here ? btn("Rescan", { act: "scan", uuid: id }) : ""}${btn("Remove from list", { act: "folderRemove", id, name: f.folder.name }, "danger")}</div></div>
+    <div class="sub mono">${esc(f.folder.path)}</div><div class="sub">${esc(f.folder.machine)} · ${esc(f.folder.user)} · added ${day(f.folder.added)}</div>
+    ${job ? `<div class="job">${jobBlock(job, null, true)}</div>` : ""}
+    ${!s ? `<div class="card empty" style="margin-top:12px">Not scanned yet.</div>` : loadingOr(st, st => { const v = folderVerdict(st);
+      return `<p>${pill(v.cls, v.text)}</p>
+      <div class="cols"><div class="card"><div class="lbl">Files</div><dl>
+          <dt>In the folder</dt><dd>${tallyTxt(st.files)} <span class="sub">(scanned ${when(s.scanned_at)})</span></dd>
+          <dt>With a copy on a drive</dt><dd>${tallyTxt(st.backed)}</dd>
+          <dt>No copy on a drive</dt><dd class="${st.not_backed.files ? "badt" : ""}">${tallyTxt(st.not_backed)}</dd>
+          <dt>History</dt><dd><a href="#/folders/${encodeURIComponent(id)}/scans">${f.scan_count} scan${f.scan_count === 1 ? "" : "s"} →</a> · <a href="#/super/f/${segs(f.folder.name)}">open in Super drive →</a></dd></dl></div>
+        <div class="card"><div class="lbl">Copies found on</div>${Object.keys(st.drives).length ? `<table>${Object.entries(st.drives).sort((a, b) => b[1] - a[1]).map(([d, n]) => `<tr><td>${esc(d)}</td><td class="r num">${num(n)} files</td></tr>`).join("")}</table>` : `<p class="sub">No drive has any of these files yet.</p>`}</div></div>
+      <h2>By subfolder</h2><div class="tw"><table><tr><th>Subfolder</th><th class="r">Files</th><th class="r">Size</th><th class="r">No copy on a drive</th></tr>
+        ${Object.entries(st.subfolders).sort((a, b) => b[1][3] - a[1][3] || b[1][1] - a[1][1]).map(([n, t]) => `<tr><td>${n ? "📁 " + esc(n) : "(files in the folder itself)"}</td><td class="r num">${num(t[0])}</td><td class="r num">${bytes(t[1])}</td>
+          <td class="r num ${t[2] ? "badt" : "sub"}">${t[2] ? `${num(t[2])} · ${bytes(t[3])}` : "–"}</td></tr>`).join("")}</table></div>
+      ${st.examples.length ? `<h2>Files with no copy on a drive</h2><div class="tw"><table>${st.examples.map(x => `<tr><td>${esc(x.path)}</td><td class="r num">${bytes(x.size)}</td><td class="sub">${mdate(x.mtime)}</td></tr>`).join("")}</table>
+        ${st.not_backed.files > st.examples.length ? `<div class="empty">First ${num(st.examples.length)} of ${num(st.not_backed.files)} shown.</div>` : ""}</div>` : ""}`; })}`;
+}
+
+
+// ---------- help ----------
+function helpPage() {
+  const info = fetchView("info", "/api/info") || {};
+  const repo = (info.remote || "").replace(/^git@github\.com:/, "https://github.com/").replace(/\.git$/, "");
+  const link = (u, t) => u ? `<a href="#" data-act="openUrl" data-url="${esc(u)}">${esc(t || u)}</a>` : esc(t || "");
+  const sec = (id, title, body) => `<div class="card" id="help-${id}" style="margin-bottom:12px"><h3 style="font-size:16px;margin:0 0 8px">${title}</h3>${body}</div>`;
+  const ol = items => `<ol style="margin:4px 0 0;padding-left:20px">${items.map(i => `<li style="margin:4px 0">${i}</li>`).join("")}</ol>`;
+  const ul = items => `<ul style="margin:4px 0 0;padding-left:20px">${items.map(i => `<li style="margin:4px 0">${i}</li>`).join("")}</ul>`;
+  const code = t => `<span class="mono" style="font-size:12px">${esc(t)}</span>`;
+  return `<h2>Help</h2>
+    <p class="sub">Backup Manager ${esc(info.version || "")} · data folder ${code(info.data_folder || "")} (branch ${code(info.branch || "")}) · ${esc(info.machine || "")} · ${esc(info.user || "")}</p>
+    ${sec("overview", "What the app does", `<p>Backup Manager keeps a record of your backup drives: what they are, how healthy they are, what is on them,
+      and whether every file has a copy. It only ever <b>reads</b> drives; copying, deleting and repairing are up to you.</p>${ul([
+      "<b>Drives</b>: hardware of every drive read; label, location, purchase date, notes; format advice; speed; backup role per volume.",
+      "<b>Health</b>: a verdict per drive (Healthy / Watch / At risk) and the checks you start: filesystem check, speed test, surface read.",
+      "<b>Backups</b>: a primary volume and its copies, compared file by file.",
+      "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan.",
+      "<b>Mac folders</b>: folders on a Mac that need backing up, and which of their files have no copy on a drive yet.",
+      "<b>Super drive</b>: everything merged into one tree, with the number of copies of each file."])}`)}
+    ${sec("accounts", "Other accounts on this Mac", `<p>The app in <b>Applications</b> serves every account, and all accounts can use <b>one data folder</b>:
+      ${code("/Users/Shared/BackupManagerData")}. What one account does, the other sees (press ⌘R to refresh).</p>${ol([
+      `<b>Setting it up, once:</b> in one account, choose <b>Clone from GitHub…</b> and put the folder in ${code("/Users/Shared")}. The app makes it writable for the other accounts.`,
+      `<b>In the other accounts:</b> just open the app. At its first launch it uses the shared folder by itself; if it already uses another one, choose <b>Backup Manager → Change Data Folder…</b> and pick ${code("/Users/Shared/BackupManagerData")}.`,
+      "If the app says this account cannot write there, open the app once in the account that created the folder.",
+      "If macOS blocks the app the first time: <b>System Settings → Privacy & Security → Open Anyway</b>. Full Disk Access is also per account (see below)."])}
+      <p><b>Both at the same time?</b> That is safe: the app lets one account write at a time, and the last change to the same detail wins. Avoid starting a check on the same drive from both.</p>
+      <p><b>GitHub</b> is only for the backup of the data and for other Macs. Any account can press <b>Sync</b>, for everyone's changes, if it is signed in to GitHub:
+      in Terminal, ${code("/opt/homebrew/bin/gh auth login")} (GitHub.com, HTTPS, <b>Yes</b> to “Authenticate Git…”; the repository is private, so the GitHub account needs access to it).
+      To see who changed what, set a name: ${code('git config --global user.name "Name"')} and ${code('git config --global user.email "name@example.com"')}.</p>`)}
+    ${sec("other-mac", "Installing on another Mac", ol([
+      `Signed in to GitHub in the browser, open the ${link(repo && repo + "/releases/latest", "latest release")} and download <b>BackupManager.zip</b>; unzip it and move <b>Backup Manager</b> to <b>Applications</b>.`,
+      "The app is not signed with an Apple Developer ID: the first time macOS blocks it. Open <b>System Settings → Privacy & Security</b> and click <b>Open Anyway</b>.",
+      `Install git (Xcode Command Line Tools): ${code("xcode-select --install")}; then ${code("brew install gh")} and ${code("gh auth login")}.`,
+      "Open the app → <b>Clone from GitHub…</b>; then set Full Disk Access as below.",
+      "Mac folders added on another Mac or account appear everywhere after Sync, but can be scanned only from their own Mac and account."]))}
+    ${sec("permissions", "Full Disk Access", `<p>Speed tests and surface reads read the whole disk directly. macOS allows that only when the app has
+      <b>Full Disk Access</b>: <b>System Settings → Privacy & Security → Full Disk Access</b>, turn on <b>Backup Manager</b>
+      (add it with <b>+</b> from Applications), then quit and reopen the app. This is per account, and macOS may forget it after
+      installing a new version (the app is not signed with an Apple Developer ID): turn it off and on again.
+      The app asks for your admin password for each raw read (through Apple's <span class="mono">authopen</span>); it only reads.</p>`)}
+    ${sec("data", "Where is my data?", `<p>Everything the app records is plain text in the <b>data</b> folder of your data folder
+      ${code((info.data_folder || "") + "/data")}, a checkout of the <b>data</b> branch of ${link(repo && repo + "/tree/data/data", "the private repository")}.
+      The code and releases are on the <b>main</b> branch.</p><table>
+      ${[["disks.json", "every drive: hardware, label, purchase date, notes"], ["volumes.json", "every volume and the drive it is on"],
+         ["backups.json", "primary and copies of each backup"], ["folders.json", "Mac folders to back up"],
+         ["readings/", "one line per Read of each drive: space, health counters, connection"], ["checks/", "filesystem checks, speed tests, surface reads"],
+         ["scans/", "one line per content scan"], ["files/", "the file lists: path, size, date of every file (most of the size)"]]
+         .map(([f, t]) => `<tr><td class="mono" style="font-size:12px">${f}</td><td>${t}</td></tr>`).join("")}</table>
+      ${ul(["Every change is committed by the app, so git history shows what changed and when; <b>Sync</b> pulls and pushes it to GitHub.",
+            "Only in your account: the app's choice of data folder (per account) and the resume point of a paused surface read (~/Library/Application Support/BackupManager)."])}`)}
+    ${sec("privacy", "Privacy", ul([
+      "The repository on GitHub is <b>private</b>: only your GitHub account can see the code, the data and the releases.",
+      "The data contains drive details, file and folder <b>names</b>, sizes and dates, and the paths of Mac folders, never file contents.",
+      "Drives are only read: nothing is ever written to them."]))}
+    ${sec("updates", "Updates", ul([
+      "At launch the app checks the repository for a newer release and shows a banner with <b>Download</b>; or use <b>Help → Check for Updates…</b>.",
+      "Download opens the release page in your browser (sign in to GitHub). Unzip and replace the app in Applications; then check Full Disk Access again.",
+      `New releases are made with ${code("scripts/release.sh <version> \"notes\"")} in the code folder.`]))}
+    ${sec("formats", "Drive formats", ul([
+      "<b>Hard drives</b> used for backups: <b>Mac OS Extended (Journaled)</b> (HFS+) is simple and fast with many files.",
+      "<b>APFS on a hard drive</b> works and is safe, but is slow with many files (scans, Spotlight, Finder), more so when nearly full; the Format column marks it “not optimal”. No need to reformat existing drives.",
+      "<b>SSDs</b>: APFS. <b>exFAT</b>: avoid for backups (no journal, easily damaged if unplugged). <b>NTFS</b>: read-only on a Mac.",
+      "No format checks file contents for silent damage; that is what checksums will add."]))}
+    ${sec("copies", "How copies are counted", ul([
+      "<b>Super drive</b>: a file's copies are the number of different <b>physical drives</b> holding it with the same file name, in a folder with the same name, with the same size and date. Duplicates on the same drive do not count.",
+      "<b>Your Super drive layout</b> (Arrange…): folders are compared where you placed them. Merge the copy's folder into the primary's place and their files count as copies even if the folders have different names on the drives.",
+      "<b>Mac folders</b>: a file is backed up when a drive has it by the same rule; the folder's own name counts as the parent of its top-level files (a folder “Trip” matches PHOTOS/Trip on a drive).",
+      "<b>Backups</b>: a copy is compared path by path with its primary: identical, missing, different (size or date), moved (same name, size and date elsewhere), only on the copy.",
+      "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones and match moved ones. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
+      "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed; hidden and system items are counted, not listed."]))}`;
+}
+
+load();

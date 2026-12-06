@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+*.pyc
+build/
+app/.build/
+
+# Reports stay local until the format is stable (see docs/DESIGN.md, section 11)
+reports/*
+!reports/README.md
+
+# Data lives on the "data" branch (the app uses a separate checkout of it)
+data/
