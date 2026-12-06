@@ -1,7 +1,7 @@
 import Foundation
 
-/// The data folder is a clone of the `backupmanager` branch of the AppData repository (one data repository,
-/// one branch per app; the code is in the BackupManager repository); recorded
+/// The data folder is a clone of one branch of your own private data repository (a setting: `DataRepo`;
+/// the code is in the public BackupManager repository); recorded
 /// data under data/ is committed after every change and synced (pull + push) on demand.
 struct Git {
     let root: URL
@@ -71,11 +71,26 @@ struct Git {
         return "Synced"
     }
 
-    static let dataBranch = "backupmanager"
+    static var dataBranch: String { DataRepo.branch }
 
     /// Clone only the data branch (the app's data folder).
     static func clone(_ url: String, into dest: URL) throws {
         let r = try runCommand(exe, ["clone", "-q", "--branch", dataBranch, "--single-branch", url, dest.path])
         guard r.status == 0 else { throw AppError(r.output.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+}
+
+/// Where the data is synced: a private repository of your own and its branch for this app. Kept in this
+/// account's preferences (no default URL: the code is public, the data repository is each user's own),
+/// prefilled when cloning; changed with Backup Manager → Data Repository….
+enum DataRepo {
+    static let defaultBranch = "backupmanager"
+    static var url: String {
+        get { UserDefaults.standard.string(forKey: "dataRepository") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "dataRepository") }
+    }
+    static var branch: String {
+        get { UserDefaults.standard.string(forKey: "dataBranch").flatMap { $0.isEmpty ? nil : $0 } ?? defaultBranch }
+        set { UserDefaults.standard.set(newValue, forKey: "dataBranch") }
     }
 }

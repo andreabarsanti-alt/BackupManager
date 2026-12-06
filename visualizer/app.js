@@ -256,6 +256,7 @@ const ACTIONS = {
   pendingDrop: b => { PENDING.splice(+b.index, 1); render(); },
   folderAdd: () => act("Choose folders in the macOS dialog", () => api("POST", "/api/folders/add")),
   folderRemove: b => { if (confirm(`Remove ${b.name} from the list?\n\nOnly the entry and its recorded file list are removed (git keeps the history). The folder on your Mac is not touched.`)) act("Removing", () => api("DELETE", `/api/folders/${b.id}`).then(() => location.hash = "#/folders")); },
+  installUpdate: () => act("Downloading and installing (Backup Manager will restart)", () => api("POST", "/api/update/install")),
   openUrl: b => api("POST", "/api/open", { url: b.url }).catch(e => { ERR = e.message; render(); }),
   checksum: b => act(b.op === "pause" ? "Pausing" : "Starting checksums", () => api("POST", `/api/volumes/${b.uuid}/checksum`, { action: b.op })),
   symptomDel: b => act("Removing", () => api("DELETE", `/api/disks/${encodeURIComponent(b.id)}/symptoms/${b.index}`)),
@@ -325,7 +326,7 @@ function header(tab) {
     <div class="sub">Read from macOS. Drives are only ever read, never written.</div></div>
     <div class="sync"><span>${esc(g)}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
     ${UPDATE?.newer ? `<div class="job" style="margin-top:12px;background:var(--okb)"><div class="hd"><span><b>Backup Manager ${esc(UPDATE.latest)} is available</b> <span class="sub">(you have ${esc(UPDATE.current)})</span>${UPDATE.notes ? `<div class="sub" style="white-space:pre-wrap">${esc(UPDATE.notes)}</div>` : ""}</span>
-      ${UPDATE.url ? btn("Download", { act: "openUrl", url: UPDATE.url }, "primary") : ""}</div></div>` : ""}
+      ${UPDATE.download ? btn("Download & Install", { act: "installUpdate" }, "primary") : UPDATE.url ? btn("Release page", { act: "openUrl", url: UPDATE.url }) : ""}</div></div>` : ""}
     <nav class="tabs"><a href="#/" class="${tab === "drives" ? "on" : ""}">Drives</a><a href="#/health" class="${tab === "health" ? "on" : ""}">Health</a><a href="#/backups" class="${tab === "backups" ? "on" : ""}">Backups</a><a href="#/content" class="${tab === "content" ? "on" : ""}">Volume content</a><a href="#/folders" class="${tab === "folders" ? "on" : ""}">Mac folders</a><a href="#/super" class="${tab === "super" ? "on" : ""}">Super drive</a></nav>
     ${ERR ? `<div class="msg">${esc(ERR)}</div>` : ""}
     ${D?.read_only ? `<div class="msg">This account cannot write to the data folder ${esc(D.read_only)}: nothing you do here will be saved. See <a href="#/help/accounts">Help: other accounts</a>.</div>` : ""}
@@ -1146,7 +1147,7 @@ function helpPage() {
       in Terminal, ${code("/opt/homebrew/bin/gh auth login")} (GitHub.com, HTTPS, <b>Yes</b> to “Authenticate Git…”; the repository is private, so the GitHub account needs access to it).
       To see who changed what, set a name: ${code('git config --global user.name "Name"')} and ${code('git config --global user.email "name@example.com"')}.</p>`)}
     ${sec("other-mac", "Installing on another Mac", ol([
-      `Signed in to GitHub in the browser, open the ${link(repo && repo + "/releases/latest", "latest release")} and download <b>BackupManager.zip</b>; unzip it and move <b>Backup Manager</b> to <b>Applications</b>.`,
+      `Open the ${link("https://github.com/andreabarsanti-alt/BackupManager/releases/latest", "latest release")} and download <b>BackupManager.zip</b>; unzip it and move <b>Backup Manager</b> to <b>Applications</b>. Later versions install themselves (Download & Install).`,
       "The app is not signed with an Apple Developer ID: the first time macOS blocks it. Open <b>System Settings → Privacy & Security</b> and click <b>Open Anyway</b>.",
       `Install git (Xcode Command Line Tools): ${code("xcode-select --install")}; then ${code("brew install gh")} and ${code("gh auth login")}.`,
       "Open the app → <b>Clone from GitHub…</b>; then set Full Disk Access as below.",
@@ -1171,7 +1172,7 @@ function helpPage() {
       "The data contains drive details, file and folder <b>names</b>, sizes and dates, and the paths of Mac folders, never file contents.",
       "Drives are only read: nothing is ever written to them."]))}
     ${sec("updates", "Updates", ul([
-      "At launch the app checks the repository for a newer release and shows a banner with <b>Download</b>; or use <b>Help → Check for Updates…</b>.",
+      "At launch the app checks GitHub for a newer release and shows a banner with <b>Download & Install</b>: it replaces the app in Applications (for every account on this Mac) and restarts; or use <b>Help → Check for Updates…</b>. The data repository is a setting: <b>Backup Manager → Data Repository…</b>.",
       "Download opens the release page in your browser (sign in to GitHub). Unzip and replace the app in Applications; then check Full Disk Access again.",
       `New releases are made with ${code("scripts/release.sh <version> \"notes\"")} in the code folder.`]))}
     ${sec("formats", "Drive formats", ul([

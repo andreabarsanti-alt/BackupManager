@@ -1000,6 +1000,11 @@ final class API {
                                     "remote": remote ?? "", "app": Bundle.main.bundlePath, "machine": Machine.name, "user": Machine.user])
         case ("GET", 1, "update", _):
             return try JSON.string(Update.check())
+        case ("POST", 2, "update", _) where r[1] == "install":
+            let u = Update.check()
+            guard u.newer else { throw AppError(u.error ?? "Already up to date.") }
+            Update.relaunch(try Update.install(u))
+            return ok
         case ("POST", 1, "open", _):
             // Open a GitHub page (release download) in the default browser.
             guard let s = body["url"] as? String, s.hasPrefix("https://github.com/"), let u = URL(string: s) else { throw AppError("Not a GitHub link.") }

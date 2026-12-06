@@ -99,12 +99,12 @@ Disk Access, where the data is, privacy, updates, drive formats and how copies a
 ## Releases and updates
 
 `scripts/release.sh 1.2.0 "notes"` sets the version, builds, tags `v1.2.0` (the tag message is the
-release note), pushes and publishes a GitHub release with `BackupManager.zip`. At launch (and from
-**Backup Manager → Check for Updates…**) the app lists the release tags of this repository with
-`git ls-remote`, signed in through the Mac's keychain like Sync (the repository is private; an account
-without a GitHub sign-in just can't check). When a newer version exists it shows a banner with **Download**,
-which opens the release page in your browser (signed in to GitHub there).
-Replace the app in Applications with the downloaded one.
+release note), pushes and publishes a GitHub release with `BackupManager.zip`. At launch (and from **Backup Manager → Check for Updates…**) the app asks GitHub for the latest release (public
+repository, no sign-in). When a newer version exists it shows a banner with **Download & Install**: the app
+downloads `BackupManager.zip`, replaces itself in /Applications (asking for an administrator password only when the
+installed copy belongs to another account) and restarts.
+The data repository (your own private one; mine: `AppData`, branch `backupmanager`) is a setting: entered
+when cloning and shown or changed with **Backup Manager → Data Repository…**.
 
 ## How data is recorded and synced
 
