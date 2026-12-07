@@ -1,15 +1,19 @@
 #!/bin/zsh
-# Build "Backup Manager.app" (arm64) into build/ and zip it for download.
+# Build "Backup Manager.app" (universal: Apple silicon + Intel) into build/ and zip it for download.
 # Needs the Xcode Command Line Tools (xcode-select --install); full Xcode is not required.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-swift build -c release --package-path app
+# Universal: Apple silicon and Intel (e.g. an iMac 2019), built one after the other and joined with lipo.
+swift build -c release --package-path app --arch arm64
+swift build -c release --package-path app --arch x86_64
+ARM=$(swift build -c release --package-path app --arch arm64 --show-bin-path)
+X86=$(swift build -c release --package-path app --arch x86_64 --show-bin-path)
 
 APP="build/Backup Manager.app"
 rm -rf "$APP" build/BackupManager.zip
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/web"
-cp app/.build/release/BackupManager "$APP/Contents/MacOS/"
+lipo -create "$ARM/BackupManager" "$X86/BackupManager" -output "$APP/Contents/MacOS/BackupManager"
 cp app/Info.plist "$APP/Contents/"
 cp app/AppIcon.icns "$APP/Contents/Resources/"     # regenerate with: swift scripts/make-icon.swift
 cp visualizer/index.html visualizer/app.js "$APP/Contents/Resources/web/"

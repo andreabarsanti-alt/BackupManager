@@ -74,7 +74,7 @@ scripts/build-app.sh
 open "build/Backup Manager.app"
 ```
 
-The app is built for Apple silicon (arm64) only for now.
+The app is universal: it runs on Apple silicon and Intel Macs (macOS 13 or later).
 
 ## First launch on a Mac (or in another account)
 
