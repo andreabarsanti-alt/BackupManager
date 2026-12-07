@@ -121,9 +121,16 @@ the same path and size on the other); the user confirms.
 
 ### data/folders.json — `{ "MAC-<UUID>": FolderRecord }`
 
-Folders on a Mac that should be backed up: `id`, `name`, `path` (absolute), `machine` (computer name),
-`machine_id` (hardware UUID), `user` (account), `added`. In git, so every account and Mac sharing the data
-sees them; a folder is scanned only from its own Mac and account. Content as for volumes:
+Folders on a Mac that should be backed up: `id`, `name`, `path` (absolute), `machine` (the Mac's name),
+`machine_id` (hardware UUID, reference only), `user` (account), `added`. In git, so every account and Mac
+sharing the data sees them; a folder is scanned only from its own Mac and account.
+
+**The Mac's name** identifies the Mac: a folder is "on this Mac" when its `machine` equals this Mac's name.
+The user chooses the name (asked at first launch, prefilled with the computer name; menu **This Mac's
+Name…**). It is stored outside the data, in `/Users/Shared/.machine-name` (one line, mode 664), shared by
+every app and account on the Mac and never synced. Renaming updates this Mac's folders. Folders whose
+`machine_id` is this Mac's hardware UUID take its name (this adopts folders recorded before names
+existed). A replacement Mac may take an old Mac's name and with it its folders. Content as for volumes:
 `data/files/MAC-<UUID>.tsv`, `data/scans/MAC-<UUID>.jsonl`. Removing a folder from the list deletes the
 entry and its file list (git keeps the history); the folder itself is never touched.
 

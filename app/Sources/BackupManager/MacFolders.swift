@@ -10,23 +10,40 @@ struct FolderRecord: Codable {
     var id: String              // "MAC-<UUID>"
     var name: String            // the folder's name (last path component)
     var path: String            // absolute path on its Mac
-    var machine: String         // computer name when added
-    var machineId: String       // hardware UUID of that Mac
+    var machine: String         // the Mac's chosen name (see Machine); identifies the Mac
+    var machineId: String       // hardware UUID of that Mac (reference only)
     var user: String            // account that added it
     var added: String
 }
 
+/// This Mac's name: chosen by the user, shared by every app and account on the Mac, never synced
+/// (/Users/Shared/.machine-name, one line). A Mac folder is "on this Mac" when its `machine` equals it, so a
+/// replacement Mac that takes the old name takes over its folders. Until a name is chosen, the computer name.
 enum Machine {
-    /// Hardware UUID of this Mac (IOPlatformUUID).
+    static let nameFile = URL(fileURLWithPath: "/Users/Shared/.machine-name")
+
+    /// Hardware UUID of this Mac (IOPlatformUUID); recorded for reference and to adopt old records.
     static let id: String = {
         let e = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
         defer { IOObjectRelease(e) }
         return (IORegistryEntryCreateCFProperty(e, "IOPlatformUUID" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String) ?? "unknown"
     }()
-    static var name: String { Host.current().localizedName ?? ProcessInfo.processInfo.hostName }
+    static var computerName: String { Host.current().localizedName ?? ProcessInfo.processInfo.hostName }
+    /// The name chosen for this Mac, if any.
+    static var chosenName: String? {
+        let s = (try? String(contentsOf: nameFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return s.isEmpty ? nil : s
+    }
+    static var name: String { chosenName ?? computerName }
+    static func setName(_ n: String) throws {
+        let s = n.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { throw AppError("The name can't be empty.") }
+        try (s + "\n").write(to: nameFile, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o664], ofItemAtPath: nameFile.path)   // other accounts may rename
+    }
     static var user: String { NSUserName() }
     /// The "drive" a Mac folder lives on, for counting copies: one per Mac.
-    static func diskKey(_ machineId: String) -> String { "MAC-" + machineId }
+    static func diskKey(_ machine: String) -> String { "MAC-" + machine }
 }
 
 extension Database {
@@ -41,7 +58,7 @@ extension Database {
         lock.lock(); defer { lock.unlock() }
         var all = folders()
         let p = URL(fileURLWithPath: path).standardizedFileURL.path
-        if let existing = all.values.first(where: { $0.machineId == Machine.id && $0.path == p }) {
+        if let existing = all.values.first(where: { $0.machine == Machine.name && $0.path == p }) {
             throw AppError("\(existing.name) is already in the list.")
         }
         let f = FolderRecord(id: "MAC-" + UUID().uuidString, name: (p as NSString).lastPathComponent, path: p,
@@ -59,8 +76,30 @@ extension Database {
         forgetContent(id)
     }
 
+    /// Whether the folder is on this Mac (by the Mac's name).
+    func onThisMac(_ f: FolderRecord) -> Bool { f.machine == Machine.name }
+
     /// Whether this Mac and account can scan the folder.
-    func isHere(_ f: FolderRecord) -> Bool { f.machineId == Machine.id && FileManager.default.isReadableFile(atPath: f.path) }
+    func isHere(_ f: FolderRecord) -> Bool { onThisMac(f) && FileManager.default.isReadableFile(atPath: f.path) }
+
+    /// Folders added on this hardware before it had its current name take that name (one-time, and after a
+    /// rename). Returns the folders' names when any changed; the caller commits.
+    func adoptFolders(renamingFrom old: String? = nil) throws -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        var all = folders(), changed: [String] = []
+        for (k, f) in all where f.machine != Machine.name && (f.machineId == Machine.id || (old != nil && f.machine == old)) {
+            all[k]?.machine = Machine.name; all[k]?.machineId = Machine.id; changed.append(f.name)
+        }
+        if !changed.isEmpty { try writeJSON(all, foldersFile) }
+        return changed
+    }
+
+    /// Machines other than this one that folders are listed for, with their hardware ids.
+    func otherMachines() -> [String: Set<String>] {
+        var m: [String: Set<String>] = [:]
+        for f in folders().values where f.machine != Machine.name { m[f.machine, default: []].insert(f.machineId) }
+        return m
+    }
 }
 
 // MARK: - Backup status of a Mac folder

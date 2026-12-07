@@ -1079,7 +1079,7 @@ function foldersPage(h) {
   }
   const groups = {};
   for (const f of FOLDERS) (groups[`${f.folder.machine} · ${f.folder.user}`] ||= []).push(f);
-  const rows = Object.entries(groups).map(([g, list]) => `<tr><th colspan="5" style="padding-top:14px;color:var(--ink);font-size:13px">${esc(g)}${list[0].here ? ` <span class="sub" style="font-weight:400">this Mac</span>` : ` <span class="sub" style="font-weight:400">another Mac or account: view only</span>`}</th></tr>` +
+  const rows = Object.entries(groups).map(([g, list]) => `<tr><th colspan="5" style="padding-top:14px;color:var(--ink);font-size:13px">${esc(g)}${` <span class="sub" style="font-weight:400">${!list[0].on_this_mac ? "on another Mac: view only" : list[0].here ? "on this Mac" : "on this Mac, not readable from this account: view only"}</span>`}</th></tr>` +
     list.map(f => { const s = f.last_scan, st = f.status, v = folderVerdict(st), job = scanJob(f.folder.id), id = f.folder.id;
       return `<tr ${s ? `class="link" data-href="#/folders/${encodeURIComponent(id)}"` : ""}><td style="padding-left:20px"><b>${esc(f.folder.name)}</b><div class="sub mono">${esc(f.folder.path)}</div></td>
         <td class="r num">${s ? `${num(s.files)}<div class="sub">${bytes(s.bytes)}</div>` : "–"}</td>
@@ -1091,7 +1091,8 @@ function foldersPage(h) {
     <div class="tw">${FOLDERS.length ? `<table><tr><th>Folder</th><th class="r">Files</th><th>Backup</th><th>Last scan</th><th></th></tr>${rows}</table>` : `<div class="empty">No folders yet.</div>`}</div>
     <p class="sub">A file counts as backed up when a drive has it with the same name, in a folder with the same name, with the same size and date
     (so a folder "Trip" matches e.g. PHOTOS/Trip on a drive). Rescan the drives and the folder before deciding to remove it from the Mac.
-    The list is kept in git, so other accounts and Macs see it; a folder can be scanned only from its own Mac and account.</p>`;
+    The list is kept in git, so other accounts and Macs see it; a folder can be scanned only from its own Mac and account.
+    Each Mac is known by the name you give it (<b>Backup Manager → This Mac's Name…</b>).</p>`;
 }
 
 function folderDetail(f) {
@@ -1151,7 +1152,9 @@ function helpPage() {
       "The app is not signed with an Apple Developer ID: the first time macOS blocks it. Open <b>System Settings → Privacy & Security</b> and click <b>Open Anyway</b>.",
       `Install git (Xcode Command Line Tools): ${code("xcode-select --install")}; then ${code("brew install gh")} and ${code("gh auth login")}.`,
       "Open the app → <b>Clone from GitHub…</b>; then set Full Disk Access as below.",
-      "Mac folders added on another Mac or account appear everywhere after Sync, but can be scanned only from their own Mac and account."]))}
+      "Give each Mac its own name when the app asks (or with <b>Backup Manager → This Mac's Name…</b>). The name is kept on the Mac in <code>/Users/Shared/.machine-name</code>, shared by your apps and accounts, and is never synced.",
+      "Mac folders added on another Mac or account appear everywhere after Sync, marked “on another Mac”, and can be scanned only from their own Mac and account.",
+      "A new Mac that replaces an old one can take the old Mac's name: the old Mac's folders then count as on the new one (same paths)."]))}
     ${sec("permissions", "Full Disk Access", `<p>Speed tests and surface reads read the whole disk directly. macOS allows that only when the app has
       <b>Full Disk Access</b>: <b>System Settings → Privacy & Security → Full Disk Access</b>, turn on <b>Backup Manager</b>
       (add it with <b>+</b> from Applications), then quit and reopen the app. This is per account, and macOS may forget it after

@@ -480,7 +480,7 @@ final class API {
     private struct ScanTarget { var root: String; var device: String; var name: String; var owner: String }
     private func scanTarget(_ id: String) throws -> ScanTarget {
         if let f = db.folders()[id] {
-            guard db.isHere(f) else { throw AppError("\(f.name) is on \(f.machine) (\(f.user)); scan it from there.") }
+            guard db.isHere(f) else { throw AppError("\(f.name) is on \(db.onThisMac(f) ? "this Mac, in the account \(f.user)" : "another Mac (\(f.machine))"); scan it from there.") }
             return ScanTarget(root: f.path, device: "mac", name: f.name, owner: f.id)
         }
         guard let v = db.volumes()[id] else { throw AppError("Unknown volume.") }
@@ -633,7 +633,7 @@ final class API {
             return (id, mapped, phys)
         }
         var diskOf = db.volumes().mapValues(\.diskId)
-        for f in folders.values { diskOf[f.id] = Machine.diskKey(f.machineId) }
+        for f in folders.values { diskOf[f.id] = Machine.diskKey(f.machine) }
         let t = SuperTree(lists, diskOf: diskOf, extraFolders: mapper.layout.folders)
         treeLock.lock(); superCache = (key, t); treeLock.unlock()
         return t
@@ -840,6 +840,7 @@ final class API {
 
     struct MacFolderView: Encodable {
         var folder: FolderRecord
+        var onThisMac: Bool              // on this Mac (by its name), whichever account
         var here: Bool                   // scannable from this Mac and account
         var lastScan: ScanRecord?
         var scanCount: Int
@@ -848,11 +849,12 @@ final class API {
 
     func foldersView() -> [MacFolderView] {
         let idx = drivesIndex(), disks = db.disks()
-        return db.folders().values.sorted { ($0.machine, $0.path) < ($1.machine, $1.path) }.map { f in
+        let me = Machine.name
+        return db.folders().values.sorted { ($0.machine != me ? 1 : 0, $0.machine, $0.path) < ($1.machine != me ? 1 : 0, $1.machine, $1.path) }.map { f in
             let scans = db.scans(f.id)
             var st = (try? tree(f.id).files).map { folderStatus(f, $0, index: idx, label: { disks[$0]?.label ?? $0 }) }
             st?.examples = []
-            return MacFolderView(folder: f, here: db.isHere(f), lastScan: scans.last, scanCount: scans.count, status: st)
+            return MacFolderView(folder: f, onThisMac: db.onThisMac(f), here: db.isHere(f), lastScan: scans.last, scanCount: scans.count, status: st)
         }
     }
 

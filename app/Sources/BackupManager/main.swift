@@ -115,6 +115,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         let a = API(db: Database(root: dataRoot), recover: true)
         a.onChange = { [weak self] in self?.notifyPage() }
         api = a
+        if Machine.chosenName == nil { askMachineName(firstRun: true) }
+        adoptFolders()
         UserDefaults.standard.set(dataRoot.path, forKey: Self.dataRootKey)
         loadPage()
         return true
@@ -205,6 +207,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             if url != current { _ = try git.run("remote", "set-url", "origin", url) }
             DataRepo.url = url; DataRepo.branch = branch
         } catch { alert("Could not change the repository", error.localizedDescription) }
+    }
+
+    // MARK: This Mac's name
+
+    /// Asks for this Mac's name (shared by the Mac's apps and accounts). On a rename, this Mac's folders follow.
+    func askMachineName(firstRun: Bool) {
+        let a = NSAlert()
+        a.messageText = firstRun ? "Name this Mac" : "This Mac's name"
+        a.informativeText = "Mac folders are listed under the Mac they are on, and the data is shared by all your Macs. "
+            + "Choose a name for this Mac; it is used by your apps and every account on this Mac. "
+            + "A Mac that replaces another one can take its name, and with it its folders."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = Machine.name
+        a.accessoryView = field
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: firstRun ? "Use “\(Machine.computerName)”" : "Cancel")
+        DispatchQueue.main.async { a.window.makeFirstResponder(field) }
+        let r = a.runModal()
+        let old = Machine.name
+        let new = r == .alertFirstButtonReturn ? field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) : (firstRun ? Machine.computerName : "")
+        guard !new.isEmpty, new != Machine.chosenName else { return }
+        if let others = api?.db.otherMachines()[new], !others.isEmpty, !others.contains(Machine.id) {
+            let w = NSAlert()
+            w.messageText = "Folders are already listed for a Mac named “\(new)”"
+            w.informativeText = "Use this name only if this Mac replaces that one: its folders will then count as on this Mac."
+            w.addButton(withTitle: "Use the Name"); w.addButton(withTitle: "Cancel")
+            guard w.runModal() == .alertFirstButtonReturn else { return firstRun ? askMachineName(firstRun: true) : () }
+        }
+        do { try Machine.setName(new) } catch { return alert("Could not save the name", error.localizedDescription) }
+        if !firstRun { adoptFolders(renamingFrom: old) }
+    }
+
+    @objc func editMachineName(_ sender: Any?) { askMachineName(firstRun: false) }
+
+    /// This Mac's folders carry its current name (folders added before it had one, or before a rename).
+    func adoptFolders(renamingFrom old: String? = nil) {
+        guard let api, let changed = try? api.db.adoptFolders(renamingFrom: old), !changed.isEmpty else { return }
+        api.git.commitData("Mac folders \(changed.sorted().joined(separator: ", ")) are on “\(Machine.name)”")
+        notifyPage()
     }
 
     @objc func revealDataFolder(_ sender: Any?) {
@@ -328,6 +369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             item("Change Data Folder…", #selector(chooseDataFolderMenu(_:))),
             item("Data Repository…", #selector(editDataRepo(_:))),
             item("Show Data Folder in Finder", #selector(revealDataFolder(_:))),
+            item("This Mac's Name…", #selector(editMachineName(_:))),
             .separator(),
             item("Hide Backup Manager", #selector(NSApplication.hide(_:)), "h"),
             item("Quit Backup Manager", #selector(NSApplication.terminate(_:)), "q"),
