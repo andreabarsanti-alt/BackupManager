@@ -97,7 +97,8 @@ function verdict(v) {
   if (r.log?.count) add("warn", `${r.log.count} disk error message${r.log.count > 1 ? "s" : ""} in the macOS log`, "A");
   if (r.connection?.below_capability) add("warn", "Connected below the enclosure's USB speed (cable, port or hub)", "A");
   else if (r.connection?.hubs) add("info", `Connected through ${r.connection.hubs} hub${r.connection.hubs > 1 ? "s" : ""}`, "A");
-  for (const c of r.changes || []) add(/^Size/.test(c) ? "bad" : /not mounted/.test(c) ? "info" : "warn", c, "A");
+  // A size change means another disk in the enclosure (or a misread), not damage: Watch, not At risk.
+  for (const c of r.changes || []) add(/not mounted/.test(c) ? "info" : "warn", c, "A");
   const nr = daysSince(r.read_at);
   if (nr > RULES.notReadDays) add("warn", `Not powered on (read) for ${nr} days`, "D");
 

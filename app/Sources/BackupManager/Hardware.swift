@@ -117,8 +117,12 @@ enum Hardware {
               let uuid = (p["VolumeUUID"] as? String) ?? (p["DiskUUID"] as? String) else { return nil }
         // APFS volumes sit on a synthesized container disk; the physical disk is behind its physical store.
         var whole = (p["ParentWholeDisk"] as? String) ?? dev
-        if let stores = p["APFSPhysicalStores"] as? [[String: Any]], let store = stores.first?["APFSPhysicalStore"] as? String,
-           let sp = diskutilInfo(store), let w = sp["ParentWholeDisk"] as? String { whole = w }
+        if let stores = p["APFSPhysicalStores"] as? [[String: Any]], let store = stores.first?["APFSPhysicalStore"] as? String {
+            // If the store does not answer, give up on this volume for now (the caller reuses the last answer)
+            // rather than report the container disk, whose smaller size would look like the drive changed size.
+            guard let sp = diskutilInfo(store), let w = sp["ParentWholeDisk"] as? String else { return nil }
+            whole = w
+        }
         let fs = try? FileManager.default.attributesOfFileSystem(forPath: mount)
         let total = (fs?[.systemSize] as? NSNumber)?.int64Value ?? 0
         let free = (fs?[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
