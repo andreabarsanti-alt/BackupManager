@@ -110,6 +110,8 @@ when cloning and shown or changed with **Backup Manager → Data Repository…**
 
 - **Read** (or **Read all**) records the drive and commits `data/` to git automatically.
   So do edits and **Forget**.
+- **Scan** lists a volume's files and, when complete, also reads its drive, so the drive's used and free space match
+  the files just listed; both go in one commit.
 - **Sync** commits anything pending, pulls (rebase) and pushes, so other Macs get the data.
 
 ## Command line

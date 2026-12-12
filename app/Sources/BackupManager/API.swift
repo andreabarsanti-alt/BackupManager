@@ -41,6 +41,14 @@ final class API {
 
     private var jobs: [String: JobView] = [:]          // key: disk id
     private let jobsLock = NSLock()
+    /// Whether a background job (scan, check) is running; the command line waits on it. Its last error, if any, is taken.
+    func waitForJobs() -> String? {
+        while true {
+            jobsLock.lock(); let n = jobs.count, e = lastError; jobsLock.unlock()
+            if n == 0 { jobsLock.lock(); lastError = nil; jobsLock.unlock(); return e }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+    }
 
     /// `recover`: record runs a crashed app left behind. Only the app itself does this; from the command line a
     /// run marked "running" may well be running in the open app.
@@ -138,20 +146,21 @@ final class API {
     func read(device: String?) throws -> [String] {
         let snaps = Hardware.connected(fresh: true).filter { device == nil || $0.device == device }
         guard !snaps.isEmpty else { throw AppError(device == nil ? "No external drive is connected." : "That drive is no longer connected.") }
-        var ids: [String] = []
-        for s in snaps {
-            let disks = db.disks()
-            let known = db.match(s, disks: disks, volumes: db.volumes())
-            // System log window: since this connection began (at most 24 h), and not before the previous reading.
-            var since = Date().addingTimeInterval(-24 * 3600)
-            if let m = s.volumes.compactMap({ $0.mountedAt.flatMap(isoDate) }).min(), m > since { since = m }
-            if let id = known, let last = db.readings(id).last.flatMap({ isoDate($0.readAt) }), last > since { since = last }
-            let smart = Smart.tool != nil ? Smart.read(device: s.device) : nil
-            ids.append(try db.record(s, smart: smart, log: SystemLog.read(device: s.device, since: since)))
-        }
+        let ids = try snaps.map(recordReading)
         let names = db.disks()
         git.commitData("Read " + ids.map { names[$0]?.label ?? $0 }.joined(separator: ", "))
         return ids
+    }
+
+    /// Records one reading of a connected disk (no commit). Returns its disk id.
+    private func recordReading(_ s: DiskSnapshot) throws -> String {
+        let known = db.match(s, disks: db.disks(), volumes: db.volumes())
+        // System log window: since this connection began (at most 24 h), and not before the previous reading.
+        var since = Date().addingTimeInterval(-24 * 3600)
+        if let m = s.volumes.compactMap({ $0.mountedAt.flatMap(isoDate) }).min(), m > since { since = m }
+        if let id = known, let last = db.readings(id).last.flatMap({ isoDate($0.readAt) }), last > since { since = last }
+        let smart = Smart.tool != nil ? Smart.read(device: s.device) : nil
+        return try db.record(s, smart: smart, log: SystemLog.read(device: s.device, since: since))
     }
 
     // MARK: Checks
@@ -517,10 +526,21 @@ final class API {
                 do { try self.db.saveFileList(uuid, r.files) }
                 catch { rec.status = "failed"; rec.message = "Could not save the file list: \(error.localizedDescription)" }
             }
-            try? self.db.addScan(uuid, rec)
+            var problems: [String] = []
+            do { try self.db.addScan(uuid, rec) }
+            catch { problems.append("the scan of \(self.volumeLabel(uuid)) could not be added to its history (\(error.localizedDescription)): its summary still shows the previous scan") }
             var msg = "Scan \(self.volumeLabel(uuid)): \(rec.files) files"
             if let a = rec.added, let rm = rec.removed, let m = rec.modified { msg += ", +\(a.files) −\(rm.files) ~\(m.files)" }
             if rec.status != "complete" { msg += " (\(rec.status))" }
+            // A drive's used and free space come from its readings: read it too, so its summary matches what was just
+            // listed (Mac folders have no reading of their own).
+            if rec.status == "complete", t.device != "mac" {
+                if let snap = Hardware.connected(fresh: true).first(where: { $0.volumes.contains { $0.uuid == uuid } }) {
+                    do { _ = try self.recordReading(snap); msg += "; read the drive" }
+                    catch { problems.append("\(self.volumeLabel(uuid)) was scanned but could not be read afterwards (\(error.localizedDescription)): press Read to update its space") }
+                } else { problems.append("\(self.volumeLabel(uuid)) was disconnected before it could be read after its scan: press Read when it is connected") }
+            }
+            if !problems.isEmpty { self.jobsLock.lock(); self.lastError = problems.joined(separator: "; "); self.jobsLock.unlock() }
             self.git.commitData(msg)
             self.jobsLock.lock(); self.stopRequested.remove(key); self.jobsLock.unlock()
             self.setJob(key, nil)

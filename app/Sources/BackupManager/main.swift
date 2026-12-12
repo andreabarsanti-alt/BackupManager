@@ -484,7 +484,9 @@ func runCLI() -> Never {
             // --post '<json>' sends a POST with that body instead (used for testing on a scratch data folder).
             let post = opt("--post").flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
             let get = opt("--body").flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
-            print(try api.handle(method: post == nil ? "GET" : "POST", path: path, body: post ?? get ?? [:])); exit(0)
+            print(try api.handle(method: post == nil ? "GET" : "POST", path: path, body: post ?? get ?? [:]))
+            if post != nil, let e = api.waitForJobs() { print("Error: \(e)") }   // a scan or check it started runs to its end
+            exit(0)
         }
     } catch { print(error.localizedDescription); exit(1) }
     print("Unknown option"); exit(2)
