@@ -192,7 +192,18 @@ both must be connected. The app never copies or deletes: it opens the job and th
 drives holding a file with the same name, size and date, in a folder with the same name (the rest of
 the path may differ, e.g. PHOTOS/2019/a.jpg and Backup/2019/a.jpg). Duplicates on the same drive
 (same or another volume of it) are ignored entirely: not counted, not listed. Files with only one copy anywhere are
-highlighted, per folder and overall.
+highlighted, per folder.
+
+**Copies tab** (`Copies.swift`): each file once (the entry with the first of its copies' paths), by number of copies:
+1, 2, more than 2, with where they are, by folder, and the files. For files on 3+ drives, a backup is *complete* for
+a file when its primary and every copy hold it. With a complete backup: copies in Mac folders can be deleted from the
+Mac (*mac*), copies on drives outside every complete backup can be deleted there (*extra*); with two or more complete
+backups the user chooses one to delete them from (*backup*, one job per volume of that backup). With none, nothing is
+suggested. Each target is a FreeFileSync *delete* job: left = an empty folder
+(`~/Library/Application Support/BackupManager/freefilesync/Empty (keep empty)`, refused if not empty), right = the
+volume's mount or the Mac folder, include filter = each file by name (never a folder, so files added since the scan
+are not touched), right-only → delete to the Trash. Files inside libraries and names that cannot be filtered exactly
+are left out. Matched by name, size and date; the user reviews in FreeFileSync and presses Synchronize.
 
 ## 5. Health
 

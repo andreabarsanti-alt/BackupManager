@@ -43,6 +43,11 @@ is safely on the drives (the folder itself is never touched). Kept in git for ev
 copies exist anywhere. Files with only one copy are highlighted. **Arrange…** gives it your own folder
 structure: create folders and drag folders from the drives into them (a view; drives are untouched).
 
+**Copies**: files with one copy, two, or more than two. For those with more than two, what can go: from a Mac
+when a backup's primary and copy hold them, from a drive outside that backup, or from one of two backups that both
+hold them (you choose). Each is a FreeFileSync job that sends exactly those files to the Trash once you review it
+and press Synchronize.
+
 **Checksums** (Health): a SHA-256 fingerprint of every file, about once a year, to catch files that changed
 silently; Backups then show copies verified by content.
 

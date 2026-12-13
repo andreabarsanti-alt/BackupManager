@@ -26,6 +26,9 @@ import AppKit
 ///   POST   /api/backups/<id>/jobs/<copy uuid>      {kind, reveal}  write the job and open it in FreeFileSync (or show it in Finder)
 ///   GET    /api/super/folder/<path…>       all scanned volumes merged by path: one folder {copies: all|1|2|3+}
 ///   GET    /api/super/search               {q, copies}: files whose path contains every word
+///   GET    /api/copies                     {copies: 1|2|3+} files by number of copies; for 3+ what can be deleted
+///   POST   /api/copies/job                 {list, reveal} write a FreeFileSync job deleting one target's files, open it
+///   POST   /api/folders/<id>/job           {elsewhere, reveal} FreeFileSync job copying a Mac folder's missing files
 ///   GET    /api/layout                     your Super drive folders and placements
 ///   POST   /api/layout                     {op: mkdir|rename|move|rmdir {path,name,to} | place {source,volume,target,merge} | unplace {id}}
 ///   GET    /api/folders                    Mac folders to back up, with backup status
@@ -1008,6 +1011,10 @@ final class API {
             try db.removeFolder(f.id)
             git.commitData("Remove Mac folder \(f.name) (\(f.machine)) from the list")
             return ok
+        case ("GET", 1, "copies", _):
+            return try JSON.string(copiesView(body["copies"] as? String ?? "1"))
+        case ("POST", 2, "copies", _) where r[1] == "job":
+            return try JSON.string(["file": try openDeleteJob(body["list"] as? String ?? "", reveal: body["reveal"] as? Bool ?? false)])
         case ("GET", 1, "backups", _):
             return try JSON.string(backupsView())
         case ("GET", 4, "backups", "compare"):

@@ -6,6 +6,7 @@ import Foundation
 ///   missing  files with no counterpart on the copy; only adds, deletes nothing
 ///   update   same path, newer on the primary; the copy's old version goes to the Trash
 ///   moved    same name, size and date in another folder: copied to the primary's place, old place to the Trash
+///   delete   (Copies tab) files with enough copies elsewhere: an empty folder on the left, so they go to the Trash
 
 /// Complete lists behind a Comparison (which keeps only examples).
 struct SyncLists {
@@ -127,7 +128,8 @@ enum FreeFileSync {
         }
         let action = ["missing": #"LeftOnly="right" LeftNewer="none" RightNewer="none" RightOnly="none""#,
                       "update": #"LeftOnly="none" LeftNewer="right" RightNewer="none" RightOnly="none""#,
-                      "moved": #"LeftOnly="right" LeftNewer="none" RightNewer="none" RightOnly="right""#][job.kind]!
+                      "moved": #"LeftOnly="right" LeftNewer="none" RightNewer="none" RightOnly="right""#,
+                      "delete": #"LeftOnly="none" LeftNewer="none" RightNewer="none" RightOnly="right""#][job.kind]!
         let junk = ["*/._*", "*/.DS_Store", "*/.fseventsd/", "*/.DocumentRevisions-V100/", "*/.Spotlight-V100/", "*/.TemporaryItems/", "*/.Trashes/"]
         func items(_ l: [String]) -> String { l.map { "            <Item>\(esc($0))</Item>" }.joined(separator: "\n") }
         return """

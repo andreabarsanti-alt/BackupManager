@@ -220,6 +220,12 @@ final class SuperTree {
     var folders: [String: Folder] = ["": Folder()]
     var copies: [Int] = []                             // per entry: physical drives holding its main version (any folder)
     var elsewhere: [Int: [(volume: String, path: String)]] = [:]   // per entry: copies on other drives, other folders (≤ 20)
+    /// Every place of each file held by 3 or more drives (by copy key): what the Copies tab can suggest to delete.
+    struct Loc { var volume: String; var path: String; var physical: String? }
+    struct Multi { var size: Int64; var mtime: Int64; var locs: [Loc] }
+    var multi: [Multi] = []
+    /// Per entry: whether it stands for its file (the first of its copies' paths), to count each file once.
+    var canonical: [Bool] = []
 
     /// What makes two files copies: same file name, same name of the folder they are in, same size and date.
     static func copyKey(_ path: String, _ size: Int64, _ mtime: Int64) -> String {
@@ -236,25 +242,27 @@ final class SuperTree {
         let total = lists.reduce(0) { $0 + $1.files.count }
         var byPath: [String: Int] = [:]; byPath.reserveCapacity(total)
         entries.reserveCapacity(total)
-        var locations: [String: [(String, String)]] = [:]; locations.reserveCapacity(total)     // copy key → (volume, path)
+        var locations: [String: [Loc]] = [:]; locations.reserveCapacity(total)     // copy key → places
         for (vol, files, phys) in lists {
             for (n, f) in files.enumerated() {
                 let h = Holder(volume: vol, size: f.size, mtime: f.mtime, physical: phys.isEmpty ? nil : phys[n])
                 if let k = byPath[f.path] { entries[k].holders.append(h) }
                 else { byPath[f.path] = entries.count; entries.append(Entry(path: f.path, holders: [h])) }
-                locations[SuperTree.copyKey(f.path, f.size, f.mtime), default: []].append((vol, f.path))
+                locations[SuperTree.copyKey(f.path, f.size, f.mtime), default: []].append(Loc(volume: vol, path: f.path, physical: h.physical))
             }
         }
         copies = Array(repeating: 1, count: entries.count)
+        canonical = Array(repeating: true, count: entries.count)
         // Totals per folder from the files directly in it, then added to every folder above.
         var direct: [String: Folder] = [:]
         for (i, e) in entries.enumerated() {
             let main = e.holders.max { $0.size < $1.size }!
             let locs = locations[SuperTree.copyKey(e.path, main.size, main.mtime)] ?? []
             let ownDisks = Set(e.holders.map { diskOf[$0.volume] ?? $0.volume })
-            copies[i] = Set(locs.map { diskOf[$0.0] ?? $0.0 }).count     // a copy counts only on another drive
-            let other = locs.filter { $0.1 != e.path && !ownDisks.contains(diskOf[$0.0] ?? $0.0) }
-            if !other.isEmpty { elsewhere[i] = Array(other.prefix(20)) }
+            copies[i] = Set(locs.map { diskOf[$0.volume] ?? $0.volume }).count     // a copy counts only on another drive
+            canonical[i] = !locs.contains { $0.path.utf8.lexicographicallyPrecedes(e.path.utf8) }
+            let other = locs.filter { $0.path != e.path && !ownDisks.contains(diskOf[$0.volume] ?? $0.volume) }
+            if !other.isEmpty { elsewhere[i] = other.prefix(20).map { ($0.volume, $0.path) } }
             let parent = e.path.lastIndex(of: "/").map { String(e.path[..<$0]) } ?? ""
             var n = direct[parent] ?? Folder()
             n.files += 1; n.bytes += main.size; n.newest = max(n.newest, e.holders.map(\.mtime).max() ?? 0)
@@ -264,6 +272,10 @@ final class SuperTree {
             for h in e.holders { n.volumes[h.volume, default: 0] += 1 }
             n.direct.append(i)
             direct[parent] = n
+        }
+        for (k, locs) in locations where Set(locs.map { diskOf[$0.volume] ?? $0.volume }).count >= 3 {
+            let f = k.split(separator: "\t", omittingEmptySubsequences: false)
+            multi.append(Multi(size: Int64(f[f.count - 2]) ?? 0, mtime: Int64(f[f.count - 1]) ?? 0, locs: locs))
         }
         func add(_ a: Folder, to n: inout Folder) {
             n.files += a.files; n.bytes += a.bytes; n.newest = max(n.newest, a.newest)

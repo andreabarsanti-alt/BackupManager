@@ -212,6 +212,12 @@ const ACTIONS = {
   forget: b => { if (confirm(`Forget ${b.label}?\n\nIts record, readings and checks are removed from the data (they stay in git history).`)) act("Forgetting", () => api("DELETE", `/api/disks/${encodeURIComponent(b.id)}`).then(() => location.hash = "#/")); },
   scan: b => act("Starting scan", () => api("POST", `/api/volumes/${b.uuid}/scan`)),
   scanStop: b => act("Stopping", () => api("POST", `/api/volumes/${b.uuid}/stop`)),
+  go: b => { location.hash = b.href; },
+  deleteJob: async b => {
+    BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
+    try { await api("POST", "/api/copies/job", { list: b.list, reveal: !!b.reveal }); ERR = ""; } catch (e) { ERR = e.message; }
+    BUSY = ""; render();
+  },
   folderJob: async b => {
     BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
     try { await api("POST", `/api/folders/${encodeURIComponent(b.id)}/job`, { elsewhere: !!b.elsewhere, reveal: !!b.reveal }); ERR = ""; } catch (e) { ERR = e.message; }
@@ -338,7 +344,7 @@ function header(tab) {
     <div class="sync"><span>${esc(g)}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
     ${UPDATE?.newer ? `<div class="job" style="margin-top:12px;background:var(--okb)"><div class="hd"><span><b>Backup Manager ${esc(UPDATE.latest)} is available</b> <span class="sub">(you have ${esc(UPDATE.current)})</span>${UPDATE.notes ? `<div class="sub" style="white-space:pre-wrap">${esc(UPDATE.notes)}</div>` : ""}</span>
       ${UPDATE.download ? btn("Download & Install", { act: "installUpdate" }, "primary") : UPDATE.url ? btn("Release page", { act: "openUrl", url: UPDATE.url }) : ""}</div></div>` : ""}
-    <nav class="tabs"><a href="#/" class="${tab === "drives" ? "on" : ""}">Drives</a><a href="#/health" class="${tab === "health" ? "on" : ""}">Health</a><a href="#/backups" class="${tab === "backups" ? "on" : ""}">Backups</a><a href="#/content" class="${tab === "content" ? "on" : ""}">Volume content</a><a href="#/folders" class="${tab === "folders" ? "on" : ""}">Mac folders</a><a href="#/super" class="${tab === "super" ? "on" : ""}">Super drive</a></nav>
+    <nav class="tabs"><a href="#/" class="${tab === "drives" ? "on" : ""}">Drives</a><a href="#/health" class="${tab === "health" ? "on" : ""}">Health</a><a href="#/backups" class="${tab === "backups" ? "on" : ""}">Backups</a><a href="#/content" class="${tab === "content" ? "on" : ""}">Volume content</a><a href="#/folders" class="${tab === "folders" ? "on" : ""}">Mac folders</a><a href="#/super" class="${tab === "super" ? "on" : ""}">Super drive</a><a href="#/copies" class="${tab === "copies" ? "on" : ""}">Copies</a></nav>
     ${ERR ? `<div class="msg">${esc(ERR)}</div>` : ""}
     ${D?.read_only ? `<div class="msg">This account cannot write to the data folder ${esc(D.read_only)}: nothing you do here will be saved. See <a href="#/help/accounts">Help: other accounts</a>.</div>` : ""}
     ${D?.not_responding?.length ? `<div class="msg">macOS is not answering about ${D.not_responding.map(m => esc(m.replace("/Volumes/", ""))).join(", ")}: the drive probably dropped off.
@@ -374,6 +380,7 @@ function renderPage() {
   }
   if (h.startsWith("#/folders")) { el.innerHTML = header("folders") + foldersPage(h); return; }
   if (h.startsWith("#/super")) { el.innerHTML = header("super") + superPage(h) + pendingBar(); return; }
+  if (h.startsWith("#/copies")) { el.innerHTML = header("copies") + copiesPage(h); return; }
   if (tab === "content") { el.innerHTML = header(tab) + contentPage(h); return; }
   if (!D) { el.innerHTML = header(tab) + (ERR ? "" : `<p class="sub">Loading…</p>`); return; }
   const find = re => { const m = h.match(re); return m && D.disks.find(x => x.disk.id === decodeURIComponent(m[1])); };
@@ -1056,10 +1063,7 @@ function superPage(h) {
       ${L && (L.placements?.length || L.folders?.length) ? `<div class="btns" style="margin:6px 0 0">${L.placements?.length ? btn(`Remove all ${L.placements.length} mappings`, { act: "layoutClear", scope: "mappings" }, "danger") : ""}${btn("Reset everything", { act: "layoutClear", scope: "all" }, "danger")}</div>` : ""}
       ${L && L.placements?.length ? `<details style="margin-top:6px"><summary>All placements (${L.placements.length})</summary><table>${L.placements.map(x => `<tr><td class="mono" style="font-size:12px">${esc(x.placement.source)}${x.volume_label ? ` <span class="sub">(${esc(x.volume_label)})</span>` : ""}</td>
         <td>→ ${esc(x.placement.target || "(top level)")}${x.placement.merge ? " (merged)" : ""}</td><td class="r">${btn("Remove", { act: "layout", op: JSON.stringify({ op: "unplace", id: x.placement.id }), text: `${x.placement.source || x.placement.name || "Loose files"} back to Unsorted` })}</td></tr>`).join("")}</table></details>` : ""}</div>`;
-  return loadingOr(v, v => `${!path ? `<div class="cols" style="margin-top:14px">
-      <div class="card"><div class="lbl">Copies of each file, anywhere</div><table>${v.distribution.map(d => `<tr><td>${d.copies === "1" ? `<b class="badt">Only one copy</b>` : d.copies + " copies"}</td><td class="r num">${num(d.files)} files</td><td class="r num">${bytes(d.bytes)}</td></tr>`).join("")}</table>
-        <p class="sub">Copies = the number of different drives holding the file: same file name, in a folder with the same name, same size and date. Duplicates on the same drive are ignored.</p></div>
-      <div class="card"><div class="lbl">Volumes merged</div><table>${v.volumes.map(x => `<tr><td>${esc(x.label)}</td><td class="r num">${num(x.files)} files</td></tr>`).join("")}</table></div></div>` : ""}
+  return loadingOr(v, v => `
     <div class="hd"><h2>Folders</h2>${btn(ARRANGE ? "Done arranging" : "Arrange…", { act: "arrange" }, ARRANGE ? "primary" : "")}</div>${superSearchBox()}<div class="crumbs">${crumbs}</div>${arrangeBar(v)}${superFilterBar(v.buckets)}
     <div class="tw"><table><tr><th><a href="#" data-act="superSort" data-key="name" title="Sort by name">Name${SUPER_SORT.key === "name" ? (SUPER_SORT.dir > 0 ? " ▲" : " ▼") : ""}</a> <span class="sub" style="font-weight:400">· ${num(v.folder.files)} ${SUPER_FILTER === "all" ? "files" : `files with ${SUPER_FILTER === "1" ? "only one copy" : SUPER_FILTER + " copies"}`} · ${bytes(v.folder.bytes)}</span></th>${[["files", "Files", 1], ["bytes", "Size", 1], ["one", "Only one copy", 1], ["two", "2 copies", 1], ["three", "3+ copies", 1], ["volumes", "Volumes", 1], ["newest", "Newest", 0]]
         .map(([k, t, right]) => sortHead(k, t, right)).join("")}</tr>
@@ -1155,6 +1159,41 @@ function folderJobCard(f, st) {
 }
 
 
+// ---------- copies ----------
+function copiesPage(h) {
+  const filter = decodeURIComponent(h.split("/")[2] || "1");
+  const v = fetchView("copies:" + filter, "/api/copies", { copies: filter });
+  const names = { "1": "Only one copy", "2": "2 copies", "3+": "More than 2 copies" };
+  const bar = v && !v.error ? `<div class="btns" style="margin:14px 0">${v.buckets.map(b =>
+    btn(`${names[b.copies]} · ${num(b.files)} · ${bytes(b.bytes)}`, { act: "go", href: "#/copies/" + encodeURIComponent(b.copies) }, b.copies === filter ? (b.copies === "1" ? "danger primary" : "primary") : "")).join("")}</div>` : "";
+  const fileTable = list => `<div class="tw"><table><tr><th>File</th><th class="r">Size</th><th>Date</th><th>On</th></tr>${list.map(f => `<tr><td>${esc(f.path)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td><td class="sub">${f.places.map(esc).join(" · ")}</td></tr>`).join("")}</table></div>`;
+  const rowsTable = (head, rows) => `<div class="tw"><table><tr><th>${head}</th><th class="r">Files</th><th class="r">Size</th></tr>${rows.map(r => `<tr><td>${esc(r.name || "(top level)")}</td><td class="r num">${num(r.files)}</td><td class="r num">${bytes(r.bytes)}</td></tr>`).join("")}</table></div>`;
+  return `${bar}${loadingOr(v, v => `
+    <p class="sub">Each file once: copies are the different drives holding it (same file name, in a folder with the same name, same size and date; your Super drive layout applies). A Mac counts as one drive. From the last scans: rescan before acting.</p>
+    ${filter === "1" ? `<p class="badt">These files exist on one drive only: losing that drive loses them.</p>` : filter === "2" ? `<p class="sub">Two copies: the usual backup (a primary and its copy), or a Mac folder and one drive.</p>` : ""}
+    ${v.plan ? copiesPlan(v.plan) : ""}
+    ${fold("cp:" + filter + ":places", `Where they are <span class="sub" style="font-weight:400">· ${tallyTxt(v.total)}</span>`, rowsTable("Drives", v.places))}
+    ${fold("cp:" + filter + ":folders", "By folder", rowsTable("Folder (Super drive)", v.folders))}
+    ${fold("cp:" + filter + ":files", `Files${v.total.files > v.files.length ? ` <span class="sub" style="font-weight:400">· first ${num(v.files.length)} of ${num(v.total.files)}</span>` : ""}`, fileTable(v.files))}`)}`;
+
+  function copiesPlan(p) {
+    const go = (list, t) => t.here ? btn("Open in FreeFileSync", { act: "deleteJob", list }, "primary") + btn("Show job file", { act: "deleteJob", list, reveal: "1" }) : `<span class="sub">${esc(t.note || "")}</span>`;
+    const targets = (prefix, list) => `<table>${list.map(t => `<tr><td>${esc(t.label)}</td><td class="r num">${num(t.files)} files</td><td class="r num">${bytes(t.bytes)}</td><td class="r"><div class="btns" style="justify-content:flex-end">${go(prefix + t.place, t)}</div></td></tr>`).join("")}</table>`;
+    const card = (title, tally, text, body, examples, k) => `<div class="card" style="margin-bottom:12px"><div class="hd"><b>${title}</b><span class="num">${tallyTxt(tally)}</span></div>
+      <p style="margin:6px 0">${text}</p>${body}${examples.length ? fold("cp:ex:" + k, `<span style="font-size:13px">Files (first ${num(examples.length)})</span>`, fileTable(examples)) : ""}</div>`;
+    return `<h2>What can go</h2>
+      <p class="sub">A <b>complete backup</b> of a file: a backup (Backups tab) whose primary and copy both hold it. Each button writes a FreeFileSync job: an empty folder on the left, the place on the right, only these files listed, and "delete what is only on the right" to the Trash.
+      <b>Nothing is deleted until you review the list in FreeFileSync and press Synchronize.</b> Files inside libraries (Photos, Lightroom…) are never listed${p.skipped.files ? ` (${tallyTxt(p.skipped)} left out: inside a library, or a name FreeFileSync cannot filter exactly)` : ""}. Matched by name, size and date, not by content. Rescan after.</p>
+      ${p.mac.length ? card("On a Mac and in a complete backup: OK to delete from the Mac", p.mac_tally, "A Mac folder holds them, and a backup's primary and copy hold them too.", targets("mac:", p.mac), p.mac_examples, "mac") : ""}
+      ${p.extra.length ? card("In a complete backup and on another drive: free space there", p.extra_tally, "A backup's primary and copy hold them; this drive, outside that backup, holds a third copy.", targets("extra:", p.extra), p.extra_examples, "extra") : ""}
+      ${p.choices.map(c => card(`In ${c.backups.length} complete backups: ${c.backups.map(b => esc(b[1])).join(" and ")}`, { files: c.files, bytes: c.bytes },
+        `Each of these backups holds them on its primary and its copy. <b>Choose the backup to remove them from</b>; the other keeps them. Run the job on the primary and on the copy.`,
+        c.backups.map(([id, name]) => `<div style="margin-top:8px"><b>Remove from ${esc(name)}</b>${targets(`backup:${c.key}:${id}:`, c.targets[id] || [])}</div>`).join(""), c.examples, c.key)).join("")}
+      ${p.no_backup.files ? card("More than 2 copies, no complete backup", p.no_backup, "No backup holds them on both its primary and its copy: nothing is suggested. Pair the drives on the Backups tab, or decide yourself.", "", p.no_backup_examples, "nob") : ""}
+      ${!p.mac.length && !p.extra.length && !p.choices.length && !p.no_backup.files ? `<p class="sub">Nothing to suggest.</p>` : ""}`;
+  }
+}
+
 // ---------- help ----------
 function helpPage() {
   const info = fetchView("info", "/api/info") || {};
@@ -1173,6 +1212,7 @@ function helpPage() {
       "<b>Backups</b>: a primary volume and its copies, compared file by file.",
       "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan.",
       "<b>Mac folders</b>: folders on a Mac that need backing up, and which of their files have no copy on a drive yet.",
+      "<b>Copies</b>: files with one copy, two, or more than two; for more than two, FreeFileSync jobs to delete the extra copies (from a Mac, from a drive outside the backup, or from one of two backups).",
       "<b>Super drive</b>: everything merged into one tree, with the number of copies of each file."])}`)}
     ${sec("accounts", "Other accounts on this Mac", `<p>The app in <b>Applications</b> serves every account, and all accounts can use <b>one data folder</b>:
       ${code("/Users/Shared/BackupManagerData")}. What one account does, the other sees (press ⌘R to refresh).</p>${ol([
@@ -1225,6 +1265,7 @@ function helpPage() {
       "<b>Your Super drive layout</b> (Arrange…): folders are compared where you placed them. Merge the copy's folder into the primary's place and their files count as copies even if the folders have different names on the drives.",
       "<b>Mac folders</b>: a file is backed up when a drive has it by the same rule; the folder's own name counts as the parent of its top-level files (a folder “Trip” matches PHOTOS/Trip on a drive). The same name, size and date in a folder with another name is shown as <b>in a different folder</b>, not as backed up; a renamed file is never a copy.",
       "<b>Backups</b>: a copy is compared path by path with its primary: identical, missing, different (size or date), moved (same name, size and date elsewhere), only on the copy.",
+      "<b>Copies tab</b>: each file counted once. A backup is <b>complete</b> for a file when its primary and copy both hold it. With one, the file's copies on a Mac or on drives outside it can go; with two, you choose the backup to remove it from. Jobs list each file by name (never a whole folder), skip files inside libraries, and send them to the Trash.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones and match moved ones. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
       "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed; hidden and system items are counted, not listed."]))}`;
