@@ -259,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
            FileManager.default.fileExists(atPath: r.appendingPathComponent("index.html").path) { return r }
         // `swift run` during development: use the repo's visualizer/ folder.
         return URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../../visualizer").standardizedFileURL
+            .appendingPathComponent("../../../visualizer").standardizedFileURL
     }
 
     /// `--route "#/set/<name>"` opens a given view at launch (useful for checking layouts).

@@ -846,14 +846,18 @@ final class API {
 
     // MARK: Mac folders
 
-    private var indexCache: (key: String, index: [String: Set<String>])?
+    private var indexCache: (key: String, index: DriveIndex)?
     /// Copy keys of every scanned drive volume → the drives holding them.
-    func drivesIndex() -> [String: Set<String>] {
+    func drivesIndex() -> DriveIndex {
         let vols = db.volumes().values.filter { db.fileListStamp($0.uuid) != nil }.sorted { $0.uuid < $1.uuid }
-        let key = vols.map { "\($0.uuid):\(db.fileListStamp($0.uuid)!.timeIntervalSince1970)" }.joined(separator: "|")
+        let folders = db.folders().keys.filter { db.fileListStamp($0) != nil }.sorted()
+        let key = (vols.map(\.uuid) + folders).map { "\($0):\(db.fileListStamp($0)!.timeIntervalSince1970)" }.joined(separator: "|")
         treeLock.lock(); let cached = indexCache; treeLock.unlock()
         if let c = cached, c.key == key { return c.index }
-        let idx = driveIndex(vols.compactMap { v in (try? tree(v.uuid).files).map { (v.diskId, $0) } })
+        // The Mac folders' files, by name, size and date: only these are looked for in other folders on the drives.
+        var wanted = Set<String>()
+        for id in folders { for f in (try? tree(id).files) ?? [] { wanted.insert(DriveIndex.fileKey(f.path, f.size, f.mtime)) } }
+        let idx = driveIndex(vols.compactMap { v in (try? tree(v.uuid).files).map { (v.diskId, $0) } }, wanted: wanted)
         treeLock.lock(); indexCache = (key, idx); treeLock.unlock()
         return idx
     }
@@ -873,7 +877,7 @@ final class API {
         return db.folders().values.sorted { ($0.machine != me ? 1 : 0, $0.machine, $0.path) < ($1.machine != me ? 1 : 0, $1.machine, $1.path) }.map { f in
             let scans = db.scans(f.id)
             var st = (try? tree(f.id).files).map { folderStatus(f, $0, index: idx, label: { disks[$0]?.label ?? $0 }) }
-            st?.examples = []
+            st?.examples = []; st?.elsewhereExamples = []
             return MacFolderView(folder: f, onThisMac: db.onThisMac(f), here: db.isHere(f), lastScan: scans.last, scanCount: scans.count, status: st)
         }
     }

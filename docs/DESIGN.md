@@ -136,7 +136,10 @@ entry and its file list (git keeps the history); the folder itself is never touc
 
 A Mac folder's file is *backed up* when a drive volume holds a file with the same name, in a folder with
 the same name, same size and date. The Mac folder's own name is the parent of its top-level files, so a
-folder `Trip` matches `PHOTOS/Trip/…` on a drive. In the Super drive a Mac folder appears under its name,
+folder `Trip` matches `PHOTOS/Trip/…` on a drive. A file with no such copy but with the same name, size and date in a
+folder with another name on a drive is *in a different folder*: shown apart (with where it is), not counted as backed
+up. A renamed file is never a copy. Only the Mac folders' own keys are looked up in other folders, so this index stays
+small. In the Super drive a Mac folder appears under its name,
 and the Mac counts as one drive.
 
 ### data/checksums/<volume UUID>.tsv — content fingerprints

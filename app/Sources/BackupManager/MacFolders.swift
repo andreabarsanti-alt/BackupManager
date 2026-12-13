@@ -106,38 +106,65 @@ extension Database {
 
 struct FolderStatus: Codable {
     var files = Tally()
-    var notBacked = Tally()                 // no copy on any drive
-    var backed = Tally()                    // at least one copy on a drive
-    var drives: [String: Int] = [:]         // drive label → files with a copy there
-    var subfolders: [String: [Int64]] = [:] // top-level subfolder → [files, bytes, not-backed files, not-backed bytes]
+    var notBacked = Tally()                 // no copy on any drive, in any folder
+    var backed = Tally()                    // a copy on a drive in a folder with the same name
+    var elsewhere = Tally()                 // no such copy, but the same file (name, size, date) in another folder on a drive
+    var drives: [String: Int] = [:]         // drive label → files with a copy there (same folder name)
+    var elsewhereDrives: [String: Int] = [:] // drive label → files found there only in another folder
+    var subfolders: [String: [Int64]] = [:] // top-level subfolder → [files, bytes, not-backed files, not-backed bytes, elsewhere files, elsewhere bytes]
     var examples: [DiffFile] = []           // not backed up (≤ 1000)
+    var elsewhereExamples: [DiffFile] = []  // in another folder (≤ 1000); otherPath = "<drive label>: <path on the drive>"
 }
 
-/// Which drives hold a file with each copy key (same file name, folder name, size, date). Drive volumes only.
-func driveIndex(_ lists: [(diskKey: String, files: [FileEntry])]) -> [String: Set<String>] {
-    var idx: [String: Set<String>] = [:]
+/// Copy keys of the scanned drives. `byFolder`: same file name, folder name, size, date (a copy, as everywhere in the
+/// app). `byFile`: same file name, size and date in any folder, with one place it is (a renamed file never matches).
+struct DriveIndex {
+    var byFolder: [String: Set<String>] = [:]
+    var byFile: [String: (disks: Set<String>, disk: String, path: String)] = [:]
+
+    static func fileKey(_ path: String, _ size: Int64, _ mtime: Int64) -> String {
+        let name = path.lastIndex(of: "/").map { path[path.index(after: $0)...] } ?? Substring(path)
+        return "\(name)\t\(size)\t\(mtime)"
+    }
+}
+
+/// Which drives hold each file. Drive volumes only. `byFile` keeps only the keys in `wanted` (the Mac folders'
+/// files), so it stays small however many files the drives hold.
+func driveIndex(_ lists: [(diskKey: String, files: [FileEntry])], wanted: Set<String>) -> DriveIndex {
+    var idx = DriveIndex()
     for (disk, files) in lists {
-        for f in files { idx[SuperTree.copyKey(f.path, f.size, f.mtime), default: []].insert(disk) }
+        for f in files {
+            idx.byFolder[SuperTree.copyKey(f.path, f.size, f.mtime), default: []].insert(disk)
+            let k = DriveIndex.fileKey(f.path, f.size, f.mtime)
+            guard wanted.contains(k) else { continue }
+            if idx.byFile[k] != nil { idx.byFile[k]!.disks.insert(disk) } else { idx.byFile[k] = ([disk], disk, f.path) }
+        }
     }
     return idx
 }
 
-func folderStatus(_ folder: FolderRecord, _ files: [FileEntry], index: [String: Set<String>], label: (String) -> String) -> FolderStatus {
+func folderStatus(_ folder: FolderRecord, _ files: [FileEntry], index: DriveIndex, label: (String) -> String) -> FolderStatus {
     var s = FolderStatus()
     var subs: [String: [Int64]] = [:]
     for f in files {
         // The folder's own name counts as the parent of its top-level files, as on a drive (e.g. PHOTOS/Trip/x.jpg).
-        let disks = index[SuperTree.copyKey(folder.name + "/" + f.path, f.size, f.mtime)] ?? []
+        let disks = index.byFolder[SuperTree.copyKey(folder.name + "/" + f.path, f.size, f.mtime)] ?? []
         s.files.add(f.size)
         let top = f.path.contains("/") ? String(f.path.split(separator: "/")[0]) : ""
-        var t = subs[top] ?? [0, 0, 0, 0]
+        var t = subs[top] ?? [0, 0, 0, 0, 0, 0]
         t[0] += 1; t[1] += f.size
-        if disks.isEmpty {
-            s.notBacked.add(f.size); t[2] += 1; t[3] += f.size
-            if s.examples.count < 1000 { s.examples.append(DiffFile(path: f.path, size: f.size, mtime: f.mtime)) }
-        } else {
+        if !disks.isEmpty {
             s.backed.add(f.size)
             for d in disks { s.drives[label(d), default: 0] += 1 }
+        } else if let e = index.byFile[DriveIndex.fileKey(f.path, f.size, f.mtime)] {
+            s.elsewhere.add(f.size); t[4] += 1; t[5] += f.size
+            for d in e.disks { s.elsewhereDrives[label(d), default: 0] += 1 }
+            if s.elsewhereExamples.count < 1000 {
+                s.elsewhereExamples.append(DiffFile(path: f.path, size: f.size, mtime: f.mtime, otherPath: "\(label(e.disk)): \(e.path)"))
+            }
+        } else {
+            s.notBacked.add(f.size); t[2] += 1; t[3] += f.size
+            if s.examples.count < 1000 { s.examples.append(DiffFile(path: f.path, size: f.size, mtime: f.mtime)) }
         }
         subs[top] = t
     }

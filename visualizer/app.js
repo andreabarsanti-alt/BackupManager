@@ -1067,6 +1067,7 @@ function folderVerdict(st) {
   if (!st) return { cls: "", text: "not scanned" };
   if (!st.files.files) return { cls: "", text: "empty" };
   if (st.not_backed.files) return { cls: "bad", text: `${num(st.not_backed.files)} files (${bytes(st.not_backed.bytes)}) have no copy on a drive` };
+  if (st.elsewhere?.files) return { cls: "warn", text: `Every file is on a drive; ${num(st.elsewhere.files)} (${bytes(st.elsewhere.bytes)}) only in a different folder` };
   return { cls: "ok", text: "Every file has a copy on a drive" };
 }
 const driveList = st => Object.entries(st?.drives || {}).sort((a, b) => b[1] - a[1]).map(([d, n]) => `${esc(d)} (${num(n)})`).join(" · ");
@@ -1084,14 +1085,15 @@ function foldersPage(h) {
     list.map(f => { const s = f.last_scan, st = f.status, v = folderVerdict(st), job = scanJob(f.folder.id), id = f.folder.id;
       return `<tr ${s ? `class="link" data-href="#/folders/${encodeURIComponent(id)}"` : ""}><td style="padding-left:20px"><b>${esc(f.folder.name)}</b><div class="sub mono">${esc(f.folder.path)}</div></td>
         <td class="r num">${s ? `${num(s.files)}<div class="sub">${bytes(s.bytes)}</div>` : "–"}</td>
-        <td>${pill(v.cls, v.text)}${st?.backed.files ? `<div class="sub">copies on: ${driveList(st)}</div>` : ""}</td>
+        <td>${pill(v.cls, v.text)}${st?.backed.files ? `<div class="sub">copies on: ${driveList(st)}</div>` : ""}${st?.elsewhere?.files && st.not_backed.files ? `<div class="sub">${num(st.elsewhere.files)} more in a different folder on a drive</div>` : ""}</td>
         <td class="sub">${s ? day(s.scanned_at) : "never scanned"}</td>
         <td class="r" style="min-width:200px">${job ? jobBlock(job, null, true) + `<div class="btns" style="justify-content:flex-end">${btn("Stop", { act: "scanStop", uuid: id })}</div>`
           : `<div class="btns" style="justify-content:flex-end">${f.here ? btn(s ? "Rescan" : "Scan", { act: "scan", uuid: id }, s ? "" : "primary") : ""}${btn("Remove", { act: "folderRemove", id, name: f.folder.name }, "danger")}</div>`}</td></tr>`; }).join("")).join("");
   return `<div class="btns" style="margin:14px 0">${btn("Add folders…", { act: "folderAdd" }, "primary")}<span class="sub">Folders on this Mac that should be backed up.</span></div>
     <div class="tw">${FOLDERS.length ? `<table><tr><th>Folder</th><th class="r">Files</th><th>Backup</th><th>Last scan</th><th></th></tr>${rows}</table>` : `<div class="empty">No folders yet.</div>`}</div>
     <p class="sub">A file counts as backed up when a drive has it with the same name, in a folder with the same name, with the same size and date
-    (so a folder "Trip" matches e.g. PHOTOS/Trip on a drive). Rescan the drives and the folder before deciding to remove it from the Mac.
+    (so a folder "Trip" matches e.g. PHOTOS/Trip on a drive). A file a drive has with the same name, size and date in a folder with another name
+    is shown as <b>in a different folder</b>; a renamed file is not counted as a copy. Rescan the drives and the folder before deciding to remove it from the Mac.
     The list is kept in git, so other accounts and Macs see it; a folder can be scanned only from its own Mac and account.
     Each Mac is known by the name you give it (<b>Backup Manager → This Mac's Name…</b>).</p>`;
 }
@@ -1108,14 +1110,19 @@ function folderDetail(f) {
       <div class="cols"><div class="card"><div class="lbl">Files</div><dl>
           <dt>In the folder</dt><dd>${tallyTxt(st.files)} <span class="sub">(scanned ${when(s.scanned_at)})</span></dd>
           <dt>With a copy on a drive</dt><dd>${tallyTxt(st.backed)}</dd>
+          <dt>Only in a different folder</dt><dd class="${st.elsewhere.files ? "warnt" : ""}">${tallyTxt(st.elsewhere)}</dd>
           <dt>No copy on a drive</dt><dd class="${st.not_backed.files ? "badt" : ""}">${tallyTxt(st.not_backed)}</dd>
           <dt>History</dt><dd><a href="#/folders/${encodeURIComponent(id)}/scans">${f.scan_count} scan${f.scan_count === 1 ? "" : "s"} →</a> · <a href="#/super/f/${segs(f.folder.name)}">open in Super drive →</a></dd></dl></div>
-        <div class="card"><div class="lbl">Copies found on</div>${Object.keys(st.drives).length ? `<table>${Object.entries(st.drives).sort((a, b) => b[1] - a[1]).map(([d, n]) => `<tr><td>${esc(d)}</td><td class="r num">${num(n)} files</td></tr>`).join("")}</table>` : `<p class="sub">No drive has any of these files yet.</p>`}</div></div>
-      <h2>By subfolder</h2><div class="tw"><table><tr><th>Subfolder</th><th class="r">Files</th><th class="r">Size</th><th class="r">No copy on a drive</th></tr>
+        <div class="card"><div class="lbl">Copies found on</div>${Object.keys(st.drives).length || Object.keys(st.elsewhere_drives).length ? `<table>${[...new Set([...Object.keys(st.drives), ...Object.keys(st.elsewhere_drives)])].sort((a, b) => (st.drives[b] || 0) - (st.drives[a] || 0) || (st.elsewhere_drives[b] || 0) - (st.elsewhere_drives[a] || 0)).map(d => `<tr><td>${esc(d)}</td><td class="r num">${st.drives[d] ? `${num(st.drives[d])} files` : "–"}</td><td class="r num sub">${st.elsewhere_drives[d] ? `+ ${num(st.elsewhere_drives[d])} in a different folder` : ""}</td></tr>`).join("")}</table>` : `<p class="sub">No drive has any of these files yet.</p>`}</div></div>
+      <h2>By subfolder</h2><div class="tw"><table><tr><th>Subfolder</th><th class="r">Files</th><th class="r">Size</th><th class="r">In a different folder</th><th class="r">No copy on a drive</th></tr>
         ${Object.entries(st.subfolders).sort((a, b) => b[1][3] - a[1][3] || b[1][1] - a[1][1]).map(([n, t]) => `<tr><td>${n ? "📁 " + esc(n) : "(files in the folder itself)"}</td><td class="r num">${num(t[0])}</td><td class="r num">${bytes(t[1])}</td>
+          <td class="r num ${t[4] ? "" : "sub"}">${t[4] ? `${num(t[4])} · ${bytes(t[5])}` : "–"}</td>
           <td class="r num ${t[2] ? "badt" : "sub"}">${t[2] ? `${num(t[2])} · ${bytes(t[3])}` : "–"}</td></tr>`).join("")}</table></div>
       ${st.examples.length ? `<h2>Files with no copy on a drive</h2><div class="tw"><table>${st.examples.map(x => `<tr><td>${esc(x.path)}</td><td class="r num">${bytes(x.size)}</td><td class="sub">${mdate(x.mtime)}</td></tr>`).join("")}</table>
-        ${st.not_backed.files > st.examples.length ? `<div class="empty">First ${num(st.examples.length)} of ${num(st.not_backed.files)} shown.</div>` : ""}</div>` : ""}`; })}`;
+        ${st.not_backed.files > st.examples.length ? `<div class="empty">First ${num(st.examples.length)} of ${num(st.not_backed.files)} shown.</div>` : ""}</div>` : ""}
+      ${st.elsewhere_examples.length ? `<h2>Files on a drive only in a different folder</h2><p class="sub">Same name, size and date, in a folder with another name. Rename or move the folder on the drive (or rescan after copying) for them to count as backed up.</p>
+        <div class="tw"><table><tr><th>In this folder</th><th class="r">Size</th><th>Date</th><th>On the drive</th></tr>${st.elsewhere_examples.map(x => `<tr><td>${esc(x.path)}</td><td class="r num">${bytes(x.size)}</td><td class="sub">${mdate(x.mtime)}</td><td class="sub mono">${esc(x.other_path)}</td></tr>`).join("")}</table>
+        ${st.elsewhere.files > st.elsewhere_examples.length ? `<div class="empty">First ${num(st.elsewhere_examples.length)} of ${num(st.elsewhere.files)} shown.</div>` : ""}</div>` : ""}`; })}`;
 }
 
 
@@ -1187,7 +1194,7 @@ function helpPage() {
     ${sec("copies", "How copies are counted", ul([
       "<b>Super drive</b>: a file's copies are the number of different <b>physical drives</b> holding it with the same file name, in a folder with the same name, with the same size and date. Duplicates on the same drive do not count.",
       "<b>Your Super drive layout</b> (Arrange…): folders are compared where you placed them. Merge the copy's folder into the primary's place and their files count as copies even if the folders have different names on the drives.",
-      "<b>Mac folders</b>: a file is backed up when a drive has it by the same rule; the folder's own name counts as the parent of its top-level files (a folder “Trip” matches PHOTOS/Trip on a drive).",
+      "<b>Mac folders</b>: a file is backed up when a drive has it by the same rule; the folder's own name counts as the parent of its top-level files (a folder “Trip” matches PHOTOS/Trip on a drive). The same name, size and date in a folder with another name is shown as <b>in a different folder</b>, not as backed up; a renamed file is never a copy.",
       "<b>Backups</b>: a copy is compared path by path with its primary: identical, missing, different (size or date), moved (same name, size and date elsewhere), only on the copy.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones and match moved ones. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
       "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed; hidden and system items are counted, not listed."]))}`;
