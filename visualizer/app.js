@@ -212,6 +212,11 @@ const ACTIONS = {
   forget: b => { if (confirm(`Forget ${b.label}?\n\nIts record, readings and checks are removed from the data (they stay in git history).`)) act("Forgetting", () => api("DELETE", `/api/disks/${encodeURIComponent(b.id)}`).then(() => location.hash = "#/")); },
   scan: b => act("Starting scan", () => api("POST", `/api/volumes/${b.uuid}/scan`)),
   scanStop: b => act("Stopping", () => api("POST", `/api/volumes/${b.uuid}/stop`)),
+  folderJob: async b => {
+    BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
+    try { await api("POST", `/api/folders/${encodeURIComponent(b.id)}/job`, { elsewhere: !!b.elsewhere, reveal: !!b.reveal }); ERR = ""; } catch (e) { ERR = e.message; }
+    BUSY = ""; render();
+  },
   syncJob: async b => {
     // No full reload afterwards: opening a job changes nothing here.
     BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
@@ -262,6 +267,11 @@ const ACTIONS = {
   checksum: b => act(b.op === "pause" ? "Pausing" : "Starting checksums", () => api("POST", `/api/volumes/${b.uuid}/checksum`, { action: b.op })),
   symptomDel: b => act("Removing", () => api("DELETE", `/api/disks/${encodeURIComponent(b.id)}/symptoms/${b.index}`)),
 };
+// Collapsible lists (<details data-k>) stay open or closed across re-renders.
+const OPEN_LISTS = new Set();
+document.addEventListener("toggle", e => { const k = e.target.dataset?.k; if (k) e.target.open ? OPEN_LISTS.add(k) : OPEN_LISTS.delete(k); }, true);
+const fold = (k, title, body) => `<details data-k="${esc(k)}" ${OPEN_LISTS.has(k) ? "open" : ""}><summary style="font-size:17px;font-weight:700;color:var(--ink);margin:28px 0 10px">${title}</summary>${body}</details>`;
+
 document.addEventListener("click", e => {
   const el = e.target.closest("[data-act]");
   if (el && !el.disabled) { e.preventDefault(); ACTIONS[el.dataset.act](el.dataset); return; }
@@ -1118,11 +1128,30 @@ function folderDetail(f) {
         ${Object.entries(st.subfolders).sort((a, b) => b[1][3] - a[1][3] || b[1][1] - a[1][1]).map(([n, t]) => `<tr><td>${n ? "📁 " + esc(n) : "(files in the folder itself)"}</td><td class="r num">${num(t[0])}</td><td class="r num">${bytes(t[1])}</td>
           <td class="r num ${t[4] ? "" : "sub"}">${t[4] ? `${num(t[4])} · ${bytes(t[5])}` : "–"}</td>
           <td class="r num ${t[2] ? "badt" : "sub"}">${t[2] ? `${num(t[2])} · ${bytes(t[3])}` : "–"}</td></tr>`).join("")}</table></div>
-      ${st.examples.length ? `<h2>Files with no copy on a drive</h2><div class="tw"><table>${st.examples.map(x => `<tr><td>${esc(x.path)}</td><td class="r num">${bytes(x.size)}</td><td class="sub">${mdate(x.mtime)}</td></tr>`).join("")}</table>
-        ${st.not_backed.files > st.examples.length ? `<div class="empty">First ${num(st.examples.length)} of ${num(st.not_backed.files)} shown.</div>` : ""}</div>` : ""}
-      ${st.elsewhere_examples.length ? `<h2>Files on a drive only in a different folder</h2><p class="sub">Same name, size and date, in a folder with another name. Rename or move the folder on the drive (or rescan after copying) for them to count as backed up.</p>
+      ${folderJobCard(f, st)}
+      ${st.examples.length ? fold("none:" + id, `Files with no copy on a drive <span class="sub" style="font-weight:400">· ${tallyTxt(st.not_backed)}</span>`, `<div class="tw"><table>${st.examples.map(x => `<tr><td>${esc(x.path)}</td><td class="r num">${bytes(x.size)}</td><td class="sub">${mdate(x.mtime)}</td></tr>`).join("")}</table>
+        ${st.not_backed.files > st.examples.length ? `<div class="empty">First ${num(st.examples.length)} of ${num(st.not_backed.files)} shown.</div>` : ""}</div>`) : ""}
+      ${st.elsewhere_examples.length ? fold("elsewhere:" + id, `Files on a drive only in a different folder <span class="sub" style="font-weight:400">· ${tallyTxt(st.elsewhere)}</span>`, `<p class="sub">Same name, size and date, in a folder with another name. Rename or move the folder on the drive (or rescan after copying) for them to count as backed up.</p>
         <div class="tw"><table><tr><th>In this folder</th><th class="r">Size</th><th>Date</th><th>On the drive</th></tr>${st.elsewhere_examples.map(x => `<tr><td>${esc(x.path)}</td><td class="r num">${bytes(x.size)}</td><td class="sub">${mdate(x.mtime)}</td><td class="sub mono">${esc(x.other_path)}</td></tr>`).join("")}</table>
-        ${st.elsewhere.files > st.elsewhere_examples.length ? `<div class="empty">First ${num(st.elsewhere_examples.length)} of ${num(st.elsewhere.files)} shown.</div>` : ""}</div>` : ""}`; })}`;
+        ${st.elsewhere.files > st.elsewhere_examples.length ? `<div class="empty">First ${num(st.elsewhere_examples.length)} of ${num(st.elsewhere.files)} shown.</div>` : ""}</div>`) : ""}`; })}`;
+}
+
+/// A FreeFileSync job that copies the folder's files with no copy to a new drive (chosen in FreeFileSync).
+function folderJobCard(f, st) {
+  if (!st.not_backed.files && !st.elsewhere.files) return "";
+  const id = f.folder.id, off = f.here ? "" : " disabled";
+  const go = (label, elsewhere, reveal, cls) => btn(label, { act: "folderJob", id, elsewhere: elsewhere ? "1" : "", reveal: reveal ? "1" : "" }, cls).replace("<button", "<button" + off);
+  const all = { files: st.not_backed.files + st.elsewhere.files, bytes: st.not_backed.bytes + st.elsewhere.bytes };
+  return `<h2>Back up with FreeFileSync</h2><div class="card">
+    <p style="margin:0 0 6px">A job that copies ${st.not_backed.files ? `the <b>${num(st.not_backed.files)} file${st.not_backed.files === 1 ? "" : "s"} (${bytes(st.not_backed.bytes)})</b> with no copy on a drive` : "these files"} from <span class="mono">${esc(f.folder.path)}</span>
+      to <span class="mono">/Volumes/NEW DRIVE/${esc(f.folder.name)}</span>. <b>In FreeFileSync, choose your drive on the right</b> (keep a folder named “${esc(f.folder.name)}” so the copies are recognised), then Compare.</p>
+    <ul class="reasons"><li>Only adds files: deletes and replaces nothing. Nothing is copied until you press Synchronize.</li>
+      <li>FreeFileSync may warn that the folders are "significantly different": expected, the job lists only the missing files.</li>
+      <li>Photos, Lightroom and other libraries are copied whole (FreeFileSync shows the real size): quit the app that uses them first.</li>
+      <li>Then rescan the drive here: the files count as backed up.</li>
+      ${f.here ? "" : `<li class="warnt">Open it on ${esc(f.folder.machine)}, from the account ${esc(f.folder.user)}.</li>`}</ul>
+    <div class="btns">${st.not_backed.files ? go("Open in FreeFileSync", false, false, "primary") + go("Show job file", false, true, "") : ""}
+      ${st.elsewhere.files ? go(`${st.not_backed.files ? "Also" : "Copy"} the ${num(st.elsewhere.files)} in a different folder (${num(all.files)} files · ${bytes(all.bytes)})`, true, false, st.not_backed.files ? "" : "primary") : ""}</div></div>`;
 }
 
 
@@ -1196,6 +1225,7 @@ function helpPage() {
       "<b>Your Super drive layout</b> (Arrange…): folders are compared where you placed them. Merge the copy's folder into the primary's place and their files count as copies even if the folders have different names on the drives.",
       "<b>Mac folders</b>: a file is backed up when a drive has it by the same rule; the folder's own name counts as the parent of its top-level files (a folder “Trip” matches PHOTOS/Trip on a drive). The same name, size and date in a folder with another name is shown as <b>in a different folder</b>, not as backed up; a renamed file is never a copy.",
       "<b>Backups</b>: a copy is compared path by path with its primary: identical, missing, different (size or date), moved (same name, size and date elsewhere), only on the copy.",
+      "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones and match moved ones. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
       "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed; hidden and system items are counted, not listed."]))}`;
 }

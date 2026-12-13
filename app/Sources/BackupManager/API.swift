@@ -882,6 +882,34 @@ final class API {
         }
     }
 
+    /// Where a Mac folder's FreeFileSync job copies to until the user picks the drive in FreeFileSync: a folder
+    /// with the Mac folder's name, so that once copied its files match by folder name.
+    static func newDriveTarget(_ f: FolderRecord) -> String { "/Volumes/NEW DRIVE/" + f.name }
+
+    /// Write a FreeFileSync job that copies the Mac folder's files with no copy on a drive (with `elsewhere`, also
+    /// those a drive has only in another folder) to a new drive, and open it. FreeFileSync starts nothing by itself.
+    func openFolderJob(_ id: String, elsewhere: Bool, reveal: Bool) throws -> String {
+        guard let f = db.folders()[id] else { throw AppError("Unknown folder.") }
+        guard db.isHere(f) else { throw AppError("\(f.name) is not on this Mac and account: open the job on its own Mac.") }
+        guard FileManager.default.fileExists(atPath: FreeFileSync.app) else { throw AppError("FreeFileSync is not in Applications.") }
+        guard let files = try? tree(f.id).files else { throw AppError("Scan the folder first.") }
+        let gaps = folderGaps(f, files, index: drivesIndex())
+        let todo = gaps.none + (elsewhere ? gaps.elsewhere : [])
+        guard var job = FreeFileSync.jobs(primary: files, lists: SyncLists(missing: todo)).first else { throw AppError("Nothing to copy: every file has a copy on a drive.") }
+        job.title = "Back up \(f.name)" + (elsewhere ? " (also files in a different folder)" : "")
+        job.intent = "Files of the Mac folder \(f.name) with no copy on a drive\(elsewhere ? ", and those a drive has only in another folder" : ""). Choose the drive on the right (the job points to \(API.newDriveTarget(f)) until you do)."
+        let dir = jobsDir.deletingLastPathComponent().appendingPathComponent("freefilesync")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = "\(f.machine) \(f.name) to a new drive\(elsewhere ? " (all)" : "")".map { "/:".contains($0) ? "-" : $0 }
+        let url = dir.appendingPathComponent(String(name) + ".ffs_gui")
+        try Data(FreeFileSync.xml(job, left: f.path, right: API.newDriveTarget(f)).utf8).write(to: url, options: .atomic)
+        DispatchQueue.main.async {
+            if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            else { NSWorkspace.shared.open([url], withApplicationAt: URL(fileURLWithPath: FreeFileSync.app), configuration: .init()) }
+        }
+        return url.path
+    }
+
     /// Ask for folders with the macOS folder picker (runs on the main thread) and add them.
     func pickFolders() throws -> [String] {
         var urls: [URL] = []
@@ -972,6 +1000,9 @@ final class API {
             guard let files = try? tree(f.id).files else { throw AppError("Scan the folder first.") }
             let disks = db.disks()
             return try JSON.string(folderStatus(f, files, index: drivesIndex(), label: { disks[$0]?.label ?? $0 }))
+        case ("POST", 3, "folders", "job"):
+            let path = try openFolderJob(r[1], elsewhere: body["elsewhere"] as? Bool ?? false, reveal: body["reveal"] as? Bool ?? false)
+            return try JSON.string(["file": path])
         case ("DELETE", 2, "folders", _):
             guard let f = db.folders()[r[1]] else { throw AppError("Unknown folder.") }
             try db.removeFolder(f.id)

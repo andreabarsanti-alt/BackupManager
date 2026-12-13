@@ -139,7 +139,10 @@ the same name, same size and date. The Mac folder's own name is the parent of it
 folder `Trip` matches `PHOTOS/Trip/…` on a drive. A file with no such copy but with the same name, size and date in a
 folder with another name on a drive is *in a different folder*: shown apart (with where it is), not counted as backed
 up. A renamed file is never a copy. Only the Mac folders' own keys are looked up in other folders, so this index stays
-small. In the Super drive a Mac folder appears under its name,
+small. A folder's page writes a FreeFileSync job (`~/Library/Application Support/BackupManager/freefilesync/`)
+that copies its files with no copy (optionally also those in a different folder) to `/Volumes/NEW DRIVE/<folder name>`,
+a placeholder: the user picks the drive in FreeFileSync. Built like a backup's "missing" job (only adds; a folder
+whose files are all missing is one filter item). In the Super drive a Mac folder appears under its name,
 and the Mac counts as one drive.
 
 ### data/checksums/<volume UUID>.tsv — content fingerprints

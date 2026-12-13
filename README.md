@@ -36,7 +36,7 @@ compared file by file (identical, missing, different, moved, extra).
 
 **Mac folders**: folders on a Mac that need backing up, added with a folder picker, scanned like a
 volume; each shows how many files have no copy on any drive yet, and which are on a drive only in a
-folder with a different name. Remove a folder from the list once it
+folder with a different name; a FreeFileSync job copies the missing ones to a drive you choose. Remove a folder from the list once it
 is safely on the drives (the folder itself is never touched). Kept in git for every account and Mac.
 
 **Super drive**: all scanned volumes merged into one tree; each file shows where it is and how many

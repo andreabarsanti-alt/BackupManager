@@ -143,6 +143,15 @@ func driveIndex(_ lists: [(diskKey: String, files: [FileEntry])], wanted: Set<St
     return idx
 }
 
+/// The folder's files with no copy on a drive (`none`) and those a drive has only in another folder (`elsewhere`).
+func folderGaps(_ folder: FolderRecord, _ files: [FileEntry], index: DriveIndex) -> (none: [FileEntry], elsewhere: [FileEntry]) {
+    var none: [FileEntry] = [], elsewhere: [FileEntry] = []
+    for f in files where index.byFolder[SuperTree.copyKey(folder.name + "/" + f.path, f.size, f.mtime)] == nil {
+        if index.byFile[DriveIndex.fileKey(f.path, f.size, f.mtime)] != nil { elsewhere.append(f) } else { none.append(f) }
+    }
+    return (none, elsewhere)
+}
+
 func folderStatus(_ folder: FolderRecord, _ files: [FileEntry], index: DriveIndex, label: (String) -> String) -> FolderStatus {
     var s = FolderStatus()
     var subs: [String: [Int64]] = [:]
