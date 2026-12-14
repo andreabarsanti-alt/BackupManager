@@ -195,13 +195,18 @@ window.addEventListener("hashchange", render);
 
 async function act(label, fn) {
   BUSY = label; render();
-  try { await fn(); ERR = ""; } catch (e) { ERR = e.message; }
+  let err = "";
+  try { await fn(); } catch (e) { err = e.message; }
   BUSY = ""; await load();
+  // load() resets ERR from the server's state: keep this action's error on screen.
+  if (err) { ERR = err; render(); }
 }
 
 const ACTIONS = {
   read: b => act(b.device ? "Reading " + b.device : "Reading all", () => api("POST", "/api/read", b.device ? { device: b.device } : {})),
   sync: () => act("Syncing", () => api("POST", "/api/sync")),
+  merge: () => { if (confirm(`Merge GitHub's data into this Mac's?\n\nBoth sides are kept: readings, scans and checks from both, the later of two dates, the newer scan's file list. A value both sides changed in another way keeps this Mac's, and is listed afterwards. Then the result is pushed.`)) act("Merging", () => api("POST", "/api/merge").then(r => alert(r.message))); },
+  restore: () => { if (confirm(`Replace this Mac's data with GitHub's?\n\nThis Mac's ${GIT.ahead} unsynced change${GIT.ahead === 1 ? "" : "s"} will be dropped (git keeps a backup of them, but the app won't show them).`)) act("Restoring", () => api("POST", "/api/restore").then(r => alert(r.message))); },
   fsck: b => act("Starting filesystem check", () => api("POST", `/api/disks/${encodeURIComponent(b.id)}/fsck`, { volume: b.volume })),
   speed: b => act("Speed test: enter your password in the macOS dialog", () => api("POST", `/api/disks/${encodeURIComponent(b.id)}/speed`)),
   surface: b => {
@@ -341,7 +346,7 @@ function header(tab) {
   const g = GIT && GIT.repo ? `${GIT.changes ? GIT.changes + " uncommitted · " : ""}${GIT.ahead ? GIT.ahead + " to push · " : ""}${GIT.behind ? GIT.behind + " to pull · " : ""}last commit ${when(GIT.last_commit)}` : "data folder is not a git repository";
   return `<div class="top"><div><h1>Backup Manager</h1>
     <div class="sub">Read from macOS. Drives are only ever read, never written.</div></div>
-    <div class="sync"><span>${esc(g)}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
+    <div class="sync"><span>${esc(g)}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}${GIT && GIT.repo && GIT.ahead && GIT.behind ? btn("Merge…", { act: "merge" }) + btn("Use GitHub's Data…", { act: "restore" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
     ${UPDATE?.newer ? `<div class="job" style="margin-top:12px;background:var(--okb)"><div class="hd"><span><b>Backup Manager ${esc(UPDATE.latest)} is available</b> <span class="sub">(you have ${esc(UPDATE.current)})</span>${UPDATE.notes ? `<div class="sub" style="white-space:pre-wrap">${esc(UPDATE.notes)}</div>` : ""}</span>
       ${UPDATE.download ? btn("Download & Install", { act: "installUpdate" }, "primary") : UPDATE.url ? btn("Release page", { act: "openUrl", url: UPDATE.url }) : ""}</div></div>` : ""}
     <nav class="tabs"><a href="#/" class="${tab === "drives" ? "on" : ""}">Drives</a><a href="#/health" class="${tab === "health" ? "on" : ""}">Health</a><a href="#/backups" class="${tab === "backups" ? "on" : ""}">Backups</a><a href="#/content" class="${tab === "content" ? "on" : ""}">Volume content</a><a href="#/folders" class="${tab === "folders" ? "on" : ""}">Mac folders</a><a href="#/super" class="${tab === "super" ? "on" : ""}">Super drive</a><a href="#/copies" class="${tab === "copies" ? "on" : ""}">Copies</a></nav>

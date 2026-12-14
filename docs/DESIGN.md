@@ -43,7 +43,7 @@ Backup Manager.app
         │  window.webkit.messageHandlers.api (method, path, body) → JSON
         ▼
   API.swift ──► Database.swift ──► data/ (text files, git)
-     │     └──► Git.swift (commit after each change, sync = pull + push)
+     │     └──► Git.swift (commit after each change, sync = pull + push), Merge.swift (Merge… / Use GitHub's Data…)
      └──► Hardware.swift + Connection.swift (diskutil, IORegistry)
 ```
 

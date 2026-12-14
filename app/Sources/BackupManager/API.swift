@@ -37,6 +37,8 @@ import AppKit
 ///   GET    /api/update                     newer release? (git tags v* on the code repo)   POST /api/open {url} opens a GitHub page
 ///   GET    /api/git                        data repo sync status
 ///   POST   /api/sync                       commit, pull, push
+///   POST   /api/merge                      after a conflict: merge GitHub's data, combining both sides, and push
+///   POST   /api/restore                    replace the data with GitHub's (unsynced commits kept under refs/backup/)
 final class API {
     let db: Database
     var git: Git { Git(root: db.root) }
@@ -1078,6 +1080,10 @@ final class API {
             return try JSON.string(git.status())
         case ("POST", 1, "sync", _):
             return try JSON.string(["message": try git.sync()])
+        case ("POST", 1, "merge", _):
+            return try JSON.string(["message": try git.mergeRemote()])
+        case ("POST", 1, "restore", _):
+            return try JSON.string(["message": try git.restoreFromRemote()])
         default:
             throw AppError("Unknown request \(method) \(path)")
         }

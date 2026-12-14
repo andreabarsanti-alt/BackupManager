@@ -65,7 +65,7 @@ struct Git {
             _ = try run("pull", "--rebase", "--autostash", "-q")
         } catch {
             _ = try? run("rebase", "--abort")
-            throw AppError("Pull failed, nothing was changed locally:\n\(error.localizedDescription)")
+            throw AppError("Sync stopped: this Mac and GitHub both changed the same data. Nothing was changed locally. Use Merge to combine both, or Use GitHub's Data to drop this Mac's unsynced changes.\n\n\(error.localizedDescription)")
         }
         _ = try run("push", "-q")
         return "Synced"

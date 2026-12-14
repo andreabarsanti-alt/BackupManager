@@ -119,6 +119,11 @@ when cloning and shown or changed with **Backup Manager → Data Repository…**
 - **Scan** lists a volume's files and, when complete, also reads its drive, so the drive's used and free space match
   the files just listed; both go in one commit.
 - **Sync** commits anything pending, pulls (rebase) and pushes, so other Macs get the data.
+- If two Macs recorded the same drive before syncing, Sync stops and changes nothing. Two buttons then appear
+  next to it: **Merge…** combines both (every reading, scan and check from both sides in time order, the later
+  of two dates, the file list of the newer scan, checksums of both; any other value both changed keeps this
+  Mac's and is listed) and pushes; **Use GitHub's Data…** drops this Mac's unsynced changes (git keeps them as
+  `refs/backup/backupmanager-<time>`). Any other conflicted file stops the merge with nothing changed.
 
 ## Command line
 
