@@ -205,6 +205,18 @@ volume's mount or the Mac folder, include filter = each file by name (never a fo
 are not touched), right-only → delete to the Trash. Files inside libraries and names that cannot be filtered exactly
 are left out. Matched by name, size and date; the user reviews in FreeFileSync and presses Synchronize.
 
+### Files changed by another app — `POST /api/files/recheck {by, paths}`
+
+PhotoCatalog keeps no file lists of its own: it reads these. When it moves, copies or changes files it names their
+absolute paths here (from the command line: `--api /api/files/recheck --post-file <json>`), and the lists follow without a
+scan (`Recheck.swift`). Each path is looked at, never taken on trust: a file that is there is added or updated, one that is
+gone is removed, by the same rules as a scan. Answer: `added`, `removed`, `modified`, `same`, `outside` (in no scanned
+drive or folder) and `not_done`: paths that can't be seen now (drive not connected, or another drive with its name;
+another Mac's folder), which are left as they are, to be asked again. A file moved inside a volume keeps its checksum. The scan
+history gets a line with `status` `update` (the totals after the change); "scanned" dates count complete scans only.
+Merge: the list of the newer full scan wins; when both sides only updated files since the same scan, both sides' changes are kept.
+`POST /api/folders/add` takes `paths` too, chosen in the other app.
+
 ## 5. Health
 
 **At each Read (automatic, no drive I/O beyond what macOS already knows):** I/O errors and retries,

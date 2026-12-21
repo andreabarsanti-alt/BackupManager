@@ -996,8 +996,12 @@ final class API {
             jobsLock.lock(); stopRequested.insert("scan:" + r[1]); jobsLock.unlock(); return ok
         case ("GET", 1, "folders", _):
             return try JSON.string(foldersView())
+        case ("POST", 2, "files", _) where r[1] == "recheck":
+            guard let paths = body["paths"] as? [String] else { throw AppError("No paths.") }
+            return try JSON.string(recheck(paths, by: body["by"] as? String ?? "Another app"))
         case ("POST", 2, "folders", _) where r[1] == "add":
-            let added = try pickFolders()
+            // `paths`: chosen in another app, else asked here
+            let added = try (body["paths"] as? [String])?.map { try db.addFolder(path: $0).name } ?? pickFolders()
             if !added.isEmpty { git.commitData("Add Mac folder\(added.count > 1 ? "s" : "") \(added.joined(separator: ", ")) (\(Machine.name))") }
             return try JSON.string(["added": added])
         case ("GET", 3, "folders", "status"):

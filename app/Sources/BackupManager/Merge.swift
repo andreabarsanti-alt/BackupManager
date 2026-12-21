@@ -8,7 +8,8 @@ import Foundation
 ///   *.json (disks, volumes, backups…)   record by record and field by field: a change made on one side only
 ///                                       is kept; a time both changed takes the later one; any other value both
 ///                                       changed keeps this Mac's and is listed in the report
-///   files/<volume>…tsv                  the list from the side whose last scan of the volume is newer
+///   files/<volume>…tsv                  the list from the side whose last scan of the volume is newer; when only
+///                                       single files were updated since the same scan, both sides' changes
 ///   checksums/<volume>.tsv              every path from both sides, the more recently checked row
 ///
 /// Any other file in conflict stops the merge, and the folder is left as it was.
@@ -27,6 +28,11 @@ enum DataMerge {
         if path.hasSuffix(".json") { return try json(path, s, notes: &notes) }
         if path.hasSuffix(".tsv"), parts.count >= 3, parts[0] == "data", parts[1] == "files" {
             let uuid = (parts[2] as NSString).deletingPathExtension
+            let ours = lastScan(s.other(false, "data/scans/\(uuid).jsonl")), theirs = lastScan(s.other(true, "data/scans/\(uuid).jsonl"))
+            if ours == theirs, !ours.isEmpty, let o = s.ours, let t = s.theirs, let b = s.base {
+                notes.append("\(name): both Macs' file changes since the same scan")
+                return fileLists(base: b, ours: o, theirs: t)
+            }
             let newer = lastScan(s.other(true, "data/scans/\(uuid).jsonl")) > lastScan(s.other(false, "data/scans/\(uuid).jsonl"))
             notes.append("\(name): the file list of the \(newer ? "newer scan from GitHub" : "newer scan on this Mac")")
             return newer ? s.theirs : s.ours
@@ -59,8 +65,21 @@ enum DataMerge {
         return all.map { String($0.2) + "\n" }.joined()
     }
 
+    /// The last full scan (records of single files updated don't count).
     private static func lastScan(_ text: String?) -> String {
-        (text ?? "").split(separator: "\n").map(time).max() ?? ""
+        (text ?? "").split(separator: "\n").filter { !$0.contains("\"status\":\"update\"") }.map(time).max() ?? ""
+    }
+
+    /// Line by line: a file only one side changed (or added, or removed) is as that side has it; both: this Mac's.
+    static func fileLists(base: String, ours: String, theirs: String) -> String {
+        func index(_ t: String) -> [Substring: Substring] {
+            Dictionary(t.split(separator: "\n").dropFirst().map { ($0.prefix { $0 != "\t" }, $0) }, uniquingKeysWith: { a, _ in a })
+        }
+        let b = index(base), o = index(ours), t = index(theirs)
+        var out = o
+        for k in Set(b.keys).union(t.keys) where t[k] != b[k] && o[k] == b[k] { out[k] = t[k] }
+        let rows = out.values.map { (Scanner.unescape($0.prefix { $0 != "\t" }), $0) }.sorted { $0.0.utf8.lexicographicallyPrecedes($1.0.utf8) }
+        return "path\tsize\tmtime\n" + rows.map { String($0.1) + "\n" }.joined()
     }
 
     // MARK: JSON

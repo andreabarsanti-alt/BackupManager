@@ -41,7 +41,7 @@ struct ChangeSet: Codable {
 struct ScanRecord: Codable {
     var scannedAt: String
     var durationS: Double
-    var status: String            // complete | stopped | failed
+    var status: String            // complete | stopped | failed | update (paths another app changed: Recheck.swift)
     var message: String?
     var device: String
     var mount: String

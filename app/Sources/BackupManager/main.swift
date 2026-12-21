@@ -482,7 +482,10 @@ func runCLI() -> Never {
         // --api /api/... : what the page receives for one request.
         if let path = opt("--api") {
             // --post '<json>' sends a POST with that body instead (used for testing on a scratch data folder).
-            let post = opt("--post").flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+            // --post-file <file>: the same from a file (long lists).
+            let given = opt("--post") ?? opt("--post-file").flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }
+            if given == nil, opt("--post-file") != nil { throw AppError("Can't read the request file.") }
+            let post = given.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
             let get = opt("--body").flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
             print(try api.handle(method: post == nil ? "GET" : "POST", path: path, body: post ?? get ?? [:]))
             if post != nil, let e = api.waitForJobs() { print("Error: \(e)") }   // a scan or check it started runs to its end
