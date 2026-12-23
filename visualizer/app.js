@@ -1243,8 +1243,8 @@ function helpPage() {
       installing a new version (the app is not signed with an Apple Developer ID): turn it off and on again.
       The app asks for your admin password for each raw read (through Apple's <span class="mono">authopen</span>); it only reads.</p>`)}
     ${sec("data", "Where is my data?", `<p>Everything the app records is plain text in the <b>data</b> folder of your data folder
-      ${code((info.data_folder || "") + "/data")}, a checkout of the <b>data</b> branch of ${link(repo && repo + "/tree/data/data", "the private repository")}.
-      The code and releases are on the <b>main</b> branch.</p><table>
+      ${code((info.data_folder || "") + "/data")}, a checkout of the ${code(info.branch || "backupmanager")} branch of ${link(repo && repo + "/tree/" + (info.branch || "backupmanager") + "/data", "your private data repository")}.
+      The code and releases are in a separate, public repository.</p><table>
       ${[["disks.json", "every drive: hardware, label, purchase date, notes"], ["volumes.json", "every volume and the drive it is on"],
          ["backups.json", "primary and copies of each backup"], ["folders.json", "Mac folders to back up"],
          ["readings/", "one line per Read of each drive: space, health counters, connection"], ["checks/", "filesystem checks, speed tests, surface reads"],
@@ -1253,18 +1253,18 @@ function helpPage() {
       ${ul(["Every change is committed by the app, so git history shows what changed and when; <b>Sync</b> pulls and pushes it to GitHub.",
             "Only in your account: the app's choice of data folder (per account) and the resume point of a paused surface read (~/Library/Application Support/BackupManager)."])}`)}
     ${sec("privacy", "Privacy", ul([
-      "The repository on GitHub is <b>private</b>: only your GitHub account can see the code, the data and the releases.",
+      "Your data is synced only to your own data repository on GitHub: keep it <b>private</b>, so that only accounts you allow can see it. The app's code and releases are in a separate <b>public</b> repository, which holds none of your data.",
       "The data contains drive details, file and folder <b>names</b>, sizes and dates, and the paths of Mac folders, never file contents.",
       "Drives are only read: nothing is ever written to them."]))}
     ${sec("updates", "Updates", ul([
       "At launch the app checks GitHub for a newer release and shows a banner with <b>Download & Install</b>: it replaces the app in Applications (for every account on this Mac) and restarts; or use <b>Help → Check for Updates…</b>. The data repository is a setting: <b>Backup Manager → Data Repository…</b>.",
-      "Download opens the release page in your browser (sign in to GitHub). Unzip and replace the app in Applications; then check Full Disk Access again.",
+      "If the banner shows <b>Release page</b> instead, it opens in your browser (no sign-in needed): download the zip, unzip it and replace the app in Applications. After any update, check Full Disk Access again.",
       `New releases are made with ${code("scripts/release.sh <version> \"notes\"")} in the code folder.`]))}
     ${sec("formats", "Drive formats", ul([
       "<b>Hard drives</b> used for backups: <b>Mac OS Extended (Journaled)</b> (HFS+) is simple and fast with many files.",
       "<b>APFS on a hard drive</b> works and is safe, but is slow with many files (scans, Spotlight, Finder), more so when nearly full; the Format column marks it “not optimal”. No need to reformat existing drives.",
       "<b>SSDs</b>: APFS. <b>exFAT</b>: avoid for backups (no journal, easily damaged if unplugged). <b>NTFS</b>: read-only on a Mac.",
-      "No format checks file contents for silent damage; that is what checksums will add."]))}
+      "No format checks file contents for silent damage; that is what <b>checksums</b> (Health) are for."]))}
     ${sec("copies", "How copies are counted", ul([
       "<b>Super drive</b>: a file's copies are the number of different <b>physical drives</b> holding it with the same file name, in a folder with the same name, with the same size and date. Duplicates on the same drive do not count.",
       "<b>Your Super drive layout</b> (Arrange…): folders are compared where you placed them. Merge the copy's folder into the primary's place and their files count as copies even if the folders have different names on the drives.",

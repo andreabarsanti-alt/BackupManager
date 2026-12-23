@@ -4,9 +4,9 @@ __pycache__/
 build/
 app/.build/
 
-# Reports stay local until the format is stable (see docs/DESIGN.md, section 11)
+# Reports stay local
 reports/*
 !reports/README.md
 
-# Data lives on the "data" branch (the app uses a separate checkout of it)
+# Data lives in the private data repository (the app uses a separate checkout of it)
 data/
