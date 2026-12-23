@@ -234,8 +234,8 @@ confirms.
 
 A copy is compared with its primary from the last complete scans: files with the same path are *identical* (same size and date)
 or *different*; the rest are *missing on the copy* or *only on the copy*, except pairs with the same name, size and date in
-different folders, which are *moved*. Shown per top-level folder. Verdict: missing files → Incomplete; different or moved → Watch;
-otherwise Identical (extra files on the copy are mentioned). A warning appears when the two scans are more than 30 days apart.
+different folders, which are *moved*. Shown per top-level folder. Verdict: missing files → Incomplete; different, moved or only
+on the copy → Watch (yellow); otherwise Identical. A warning appears when the two scans are more than 30 days apart.
 
 ### Mac folders
 
@@ -278,6 +278,8 @@ points, so they must be connected.
 | *missing* | Backups | Left-only → copy, nothing else. Application libraries with missing files are included whole, since scans list only their originals |
 | *update* | Backups | Left newer → replace, old version to the Trash |
 | *moved* | Backups | The primary's path is copied and the old path on the copy goes to the Trash (exact names only) |
+| *keep* | Backups | Files only on the copy: right-only → copied to the primary, nothing else. A library is copied whole, and only if the primary has none there and none of its files are elsewhere on the primary |
+| *remove* | Backups | The alternative to *keep*: right-only → Trash of the copy. Each file is listed by name, never a folder; files inside libraries and names that cannot be filtered exactly are left out |
 | *folder* | Mac folders | Copies the files with no copy (optionally also those in a different folder) to `/Volumes/NEW DRIVE/<folder name>`, a placeholder: the user picks the drive in FreeFileSync. Only adds; a folder whose files are all missing is one filter item |
 | *delete* | Copies | Left = an empty folder (`Empty (keep empty)` beside the jobs, refused if not empty), right = the volume's mount or the Mac folder; right-only → delete to the Trash. Each file is listed by name, never a folder, so files added since the scan are not touched. Files inside libraries and names that cannot be filtered exactly are left out |
 

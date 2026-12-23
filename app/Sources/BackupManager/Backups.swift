@@ -161,7 +161,12 @@ func compareVolumes(_ p: [FileEntry], _ c: [FileEntry], collect: ((SyncLists) ->
             if moved.count < 1000 { moved.append(DiffFile(path: f.path, size: f.size, mtime: f.mtime, otherPath: onlyC[k].path)) }
         } else { stillP.append(f) }
     }
-    if let collect { lists.missing = stillP; collect(lists) }
+    if let collect {
+        lists.missing = stillP
+        lists.extra = onlyC.enumerated().filter { !usedCopy.contains($0.offset) }.map(\.element)
+        for f in c { if let l = FreeFileSync.library(f.path) { lists.copyLibraries[l, default: 0] += 1 } }
+        collect(lists)
+    }
     var exP: [DiffFile] = [], exC: [DiffFile] = []
     for f in stillP {
         r.onlyPrimary.add(f.size); bump(f.path, \.onlyPrimary, f.size)

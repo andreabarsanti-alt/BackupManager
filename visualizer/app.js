@@ -901,7 +901,8 @@ function copyVerdict(c) {
   if (c.different.files) return { cls: "warn", text: `${num(c.different.files)} files differ (size or date)` };
   if (c.moved.files) return { cls: "warn", text: `Complete, but ${num(c.moved.files)} files are in other folders` };
   const ver = c.verified && c.verified.files === c.identical.files && c.identical.files ? ", verified by checksums" : "";
-  return { cls: "ok", text: (c.only_copy.files ? `Identical (copy has ${num(c.only_copy.files)} extra files)` : "Identical copy") + ver };
+  if (c.only_copy.files) return { cls: "warn", text: `Complete, but ${num(c.only_copy.files)} files are only on the copy${ver}` };
+  return { cls: "ok", text: "Identical copy" + ver };
 }
 const tallyTxt = t => `${num(t.files)} · ${bytes(t.bytes)}`;
 
@@ -939,22 +940,27 @@ function backupsPage(h) {
 }
 
 /// FreeFileSync jobs for one copy: what each is for, what it does, and buttons to open it.
-function syncJobs(id, copy, vol) {
+function syncJobs(id, copy, extra) {
   const url = `/api/backups/${encodeURIComponent(id)}/jobs/${encodeURIComponent(copy)}`;
   return `<h2>FreeFileSync jobs</h2>${loadingOr(fetchView(`syncjobs:${id}:${copy}`, url), v => {
-    if (!v.jobs.length) return `<p class="sub">No job needed: the copy has everything the primary has.</p>`;
+    if (!v.jobs.length) return `<p class="sub">${extra ? "No job for the files only on the copy: they are inside application libraries or have special characters in their names. Look at them yourself." : "No job needed: the copy has everything the primary has."}</p>`;
     let free = v.free_bytes;
-    return `<p class="sub">Open a job and FreeFileSync compares the two drives and lists every action. <b>Nothing is copied or deleted until you press Synchronize there.</b> Run them in this order, then rescan the copy.
+    return `<p class="sub">Open a job and FreeFileSync compares the two drives and lists every action. <b>Nothing is copied or deleted until you press Synchronize there.</b> Run numbered jobs in this order, then rescan the drives that changed.
       FreeFileSync will probably warn that the folders are "significantly different": that is expected, because a job contains only the files that differ. Check that the two drives are the right ones and go on.</p>
-    ${v.blocked ? `<p class="warnt">${esc(v.blocked)}</p>` : `<p class="sub">From <span class="mono">${esc(v.from)}</span> to <span class="mono">${esc(v.to)}</span>.</p>`}
+    ${v.blocked ? `<p class="warnt">${esc(v.blocked)}</p>` : `<p class="sub">In FreeFileSync the primary is on the left (<span class="mono">${esc(v.from)}</span>), the copy on the right (<span class="mono">${esc(v.to)}</span>).</p>`}
     ${v.jobs.map((j, n) => {
-      const before = free; if (free != null) free -= j.bytes;
+      // Files only on the copy: two alternatives. "keep" fills the primary, "remove" needs no space.
+      const keep = j.kind === "keep", choice = keep || j.kind === "remove";
+      const before = keep ? v.primary_free_bytes : choice ? null : free, live = keep ? v.primary_free_is_live : v.free_is_live;
+      if (!choice && free != null) free -= j.bytes;
+      const head = choice && !["keep", "remove"].includes(v.jobs[n - 1]?.kind) ? `<h3>Files only on the copy: keep or remove</h3>
+        <p class="sub">Use the job that fits. To keep some and remove others, open one and exclude the rows you do not want in FreeFileSync; then rescan and use the other for the rest.</p>` : "";
       const tight = before != null && j.bytes > before * 0.9;
       const go = (label, reveal, cls) => btn(label, { act: "syncJob", url, kind: j.kind, reveal }, cls).replace("<button", v.blocked ? "<button disabled" : "<button");
-      return `<div class="card" style="margin-bottom:12px"><div class="hd"><b>${n + 1}. ${esc(j.title)}</b><span class="num">${num(j.files)} files · ${bytes(j.bytes)}</span></div>
+      return `${head}<div class="card" style="margin-bottom:12px"><div class="hd"><b>${choice ? "" : `${n + 1}. `}${esc(j.title)}</b><span class="num">${num(j.files)} files · ${bytes(j.bytes)}</span></div>
         <p style="margin:6px 0">${esc(j.intent)}</p>
         <ul class="reasons">${j.effects.map(x => `<li>${esc(x)}</li>`).join("")}${j.warnings.map(x => `<li class="warnt">${esc(x)}</li>`).join("")}
-          ${before != null ? `<li class="${j.bytes > before ? "badt" : tight ? "warnt" : "sub"}">Needs ${bytes(j.bytes)}; ${bytes(before)} free on the copy${n ? " after the jobs above" : ""}${v.free_is_live ? "" : " (at its last reading)"}.${j.bytes > before ? " It does not fit." : tight ? " Tight." : ""}</li>` : ""}</ul>
+          ${before != null ? `<li class="${j.bytes > before ? "badt" : tight ? "warnt" : "sub"}">Needs ${bytes(j.bytes)}; ${bytes(before)} free on the ${keep ? "primary" : "copy"}${n && !keep ? " after the jobs above" : ""}${live ? "" : " (at its last reading)"}.${j.bytes > before ? " It does not fit." : tight ? " Tight." : ""}</li>` : ""}</ul>
         <details style="margin:6px 0"><summary>Where (largest folders)</summary><table>${j.places.map(x => `<tr><td>${esc(x.path || "(top of the drive)")}</td><td class="r num">${num(x.files)} files</td><td class="r num">${bytes(x.bytes)}</td></tr>`).join("")}</table></details>
         <div class="btns">${go("Open in FreeFileSync", "", "primary")}${go("Show job file", "1", "")}</div></div>`; }).join("")}`; })}`;
 }
@@ -969,7 +975,7 @@ function compareView(b, id, copy) {
     ${loadingOr(m, m => { const v = copyVerdict(m);
       if (m.content_differs) m.content_differs.files = m.content_differs.files || 0;
       const catsAll = [["content_differs", "Same name, size, date but different content", "bad"]];
-      const cats = [["identical", "Identical", "ok"], ["only_primary", "Missing on the copy", "bad"], ["different", "Different size or date", "warn"], ["moved", "In another folder on the copy", "warn"], ["only_copy", "Only on the copy", ""]];
+      const cats = [["identical", "Identical", "ok"], ["only_primary", "Missing on the copy", "bad"], ["different", "Different size or date", "warn"], ["moved", "In another folder on the copy", "warn"], ["only_copy", "Only on the copy", "warn"]];
       const list = (k, rows) => rows.length ? `<details><summary>${cats.concat(catsAll).find(c => c[0] === k)[1]}: ${num(m[k].files)} files${m[k].files > rows.length ? ` (first ${rows.length} shown)` : ""}</summary><div class="tw"><table>${rows.map(f =>
         `<tr><td>${esc(f.path)}${f.other_path ? `<div class="sub">→ ${esc(f.other_path)}</div>` : ""}</td><td class="r num">${bytes(f.size)}${f.other_size != null ? `<div class="sub">copy ${bytes(f.other_size)}</div>` : ""}</td>
           <td class="sub">${mdate(f.mtime)}${f.other_mtime != null ? `<br>copy ${mdate(f.other_mtime)}` : ""}</td></tr>`).join("")}</table></div></details>` : "";
@@ -979,7 +985,7 @@ function compareView(b, id, copy) {
       <div class="tw"><table><tr><th></th>${cats.map(c => `<th class="r">${c[1]}</th>`).join("")}</tr>
         <tr><td><b>Whole volume</b></td>${cats.map(c => `<td class="r num ${m[c[0]].files && c[2] === "bad" ? "badt" : m[c[0]].files && c[2] === "warn" ? "warnt" : ""}">${m[c[0]].files ? tallyTxt(m[c[0]]) : "–"}</td>`).join("")}</tr>
         ${m.folders.map(f => `<tr><td>${esc(f.name || "(root files)")}</td>${cats.map(c => `<td class="r num ${f[c[0]].files && c[2] === "bad" ? "badt" : f[c[0]].files && c[2] === "warn" ? "warnt" : "sub"}">${f[c[0]].files ? tallyTxt(f[c[0]]) : "–"}</td>`).join("")}</tr>`).join("")}</table></div>
-      ${syncJobs(id, copy, c.volume)}
+      ${syncJobs(id, copy, m.only_copy.files)}
       <h2>Files</h2>${["content_differs", "only_primary", "different", "moved", "only_copy"].map(k => list(k, m.examples[k] || [])).join("") || `<p class="sub">Nothing to list: the copy is identical.</p>`}`; })}`;
 }
 
@@ -1272,7 +1278,7 @@ function helpPage() {
       "<b>Backups</b>: a copy is compared path by path with its primary: identical, missing, different (size or date), moved (same name, size and date elsewhere), only on the copy.",
       "<b>Copies tab</b>: each file counted once. A backup is <b>complete</b> for a file when its primary and copy both hold it. With one, the file's copies on a Mac or on drives outside it can go; with two, you choose the backup to remove it from. Jobs list each file by name (never a whole folder), skip files inside libraries, and send them to the Trash.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
-      "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones and match moved ones. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
+      "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
       "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed; hidden and system items are counted, not listed."]))}`;
 }
 

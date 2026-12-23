@@ -6,6 +6,8 @@ import Foundation
 ///   missing  files with no counterpart on the copy; only adds, deletes nothing
 ///   update   same path, newer on the primary; the copy's old version goes to the Trash
 ///   moved    same name, size and date in another folder: copied to the primary's place, old place to the Trash
+///   keep     only on the copy: copied to the primary; deletes nothing    } the user picks
+///   remove   only on the copy: to the Trash of the copy                  } one of the two
 ///   delete   (Copies tab) files with enough copies elsewhere: an empty folder on the left, so they go to the Trash
 
 /// Complete lists behind a Comparison (which keeps only examples).
@@ -13,11 +15,13 @@ struct SyncLists {
     var missing: [FileEntry] = []
     var moved: [(primary: FileEntry, copyPath: String)] = []
     var different: [(primary: FileEntry, copy: FileEntry)] = []
+    var extra: [FileEntry] = []                       // only on the copy
+    var copyLibraries: [String: Int] = [:]            // library on the copy → files listed in it
 }
 
 struct SyncJob: Encodable {
     struct Place: Encodable { var path: String; var files: Int; var bytes: Int64 }
-    var kind: String                  // missing | update | moved
+    var kind: String                  // missing | update | moved | keep | remove
     var title: String
     var intent: String
     var effects: [String]             // what FreeFileSync will do, in plain words
@@ -118,6 +122,47 @@ enum FreeFileSync {
             if pairs.count < lists.moved.count { job.warnings.append("\(lists.moved.count - pairs.count) file(s) with special characters in their names are left out.") }
             if !pairs.isEmpty { out.append(job) }
         }
+        return out + extraJobs(primary: primary, lists: lists)
+    }
+
+    /// Files only on the copy: two alternative jobs, to keep them (copy to the primary) or to remove them.
+    private static func extraJobs(primary: [FileEntry], lists: SyncLists) -> [SyncJob] {
+        guard !lists.extra.isEmpty else { return [] }
+        var out: [SyncJob] = []
+        let loose = lists.extra.filter { library($0.path) == nil }
+        // A library is copied only as a whole and only where the primary has none: adding files to an existing
+        // library, behind its database, would damage it.
+        let onPrimary = Set(primary.compactMap { library($0.path) })
+        var extraIn: [String: Int] = [:]
+        for f in lists.extra { if let l = library(f.path) { extraIn[l, default: 0] += 1 } }
+        let whole = Set(extraIn.filter { !onPrimary.contains($0.key) && lists.copyLibraries[$0.key] == $0.value }.keys)
+        let keep = lists.extra.filter { f in library(f.path).map(whole.contains) ?? true }
+        if !keep.isEmpty {
+            var job = SyncJob(kind: "keep", title: "Copy them to the primary",
+                              intent: "These files are on the copy and nowhere on the primary. Use this job to keep them: afterwards both drives have them.",
+                              effects: ["Copies them from the copy to the same folders on the primary.", "Deletes nothing and replaces nothing."],
+                              files: keep.count, bytes: keep.reduce(0) { $0 + $1.size }, places: places(keep),
+                              include: Set(whole.map { item($0, folder: true).text } + loose.map { item($0.path).text }).sorted())
+            if !whole.isEmpty {
+                job.warnings.append("\(whole.count) application librar\(whole.count == 1 ? "y is" : "ies are") copied as a whole (database, previews and other files too), so the real size is larger than shown. Close the application that uses \(whole.count == 1 ? "it" : "them") first.")
+            }
+            let left = lists.extra.count - keep.count
+            if left > 0 { job.warnings.append("\(left) file(s) inside application libraries are left out: adding them to a library the primary already has could damage it.") }
+            out.append(job)
+        }
+        // Exact names only and never a folder, because this job deletes.
+        let remove = loose.filter { item($0.path).exact }
+        if !remove.isEmpty {
+            var job = SyncJob(kind: "remove", title: "Remove them from the copy",
+                              intent: "These files are on the copy and nowhere on the primary. Use this job if you deleted them from the primary on purpose.",
+                              effects: ["Moves them to the Trash of the copy.", "Changes nothing on the primary."],
+                              files: remove.count, bytes: remove.reduce(0) { $0 + $1.size }, places: places(remove),
+                              include: remove.map { item($0.path).text }.sorted())
+            job.warnings.append("The primary does not have these files, so this may be the last copy of them. Check the list first.")
+            let left = lists.extra.count - remove.count
+            if left > 0 { job.warnings.append("\(left) file(s) inside application libraries or with special characters in their names are left out.") }
+            out.append(job)
+        }
         return out
     }
 
@@ -129,6 +174,8 @@ enum FreeFileSync {
         let action = ["missing": #"LeftOnly="right" LeftNewer="none" RightNewer="none" RightOnly="none""#,
                       "update": #"LeftOnly="none" LeftNewer="right" RightNewer="none" RightOnly="none""#,
                       "moved": #"LeftOnly="right" LeftNewer="none" RightNewer="none" RightOnly="right""#,
+                      "keep": #"LeftOnly="none" LeftNewer="none" RightNewer="none" RightOnly="left""#,
+                      "remove": #"LeftOnly="none" LeftNewer="none" RightNewer="none" RightOnly="right""#,
                       "delete": #"LeftOnly="none" LeftNewer="none" RightNewer="none" RightOnly="right""#][job.kind]!
         let junk = ["*/._*", "*/.DS_Store", "*/.fseventsd/", "*/.DocumentRevisions-V100/", "*/.Spotlight-V100/", "*/.TemporaryItems/", "*/.Trashes/"]
         func items(_ l: [String]) -> String { l.map { "            <Item>\(esc($0))</Item>" }.joined(separator: "\n") }

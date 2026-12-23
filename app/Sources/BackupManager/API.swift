@@ -807,6 +807,8 @@ final class API {
         var from: String?, to: String?   // where the two volumes are mounted
         var freeBytes: Int64?            // free on the copy now, else at its last reading
         var freeIsLive: Bool
+        var primaryFreeBytes: Int64?     // the same for the primary (for files copied back to it)
+        var primaryFreeIsLive: Bool
     }
 
     private func syncLists(_ primary: String, _ copy: String) throws -> (files: [FileEntry], lists: SyncLists) {
@@ -827,9 +829,12 @@ final class API {
         else if p == nil || c == nil {
             blocked = "Connect " + [p == nil ? volumeLabel(primary) : nil, c == nil ? volumeLabel(copy) : nil].compactMap { $0 }.joined(separator: " and ") + " to open the jobs."
         }
-        let known = db.volumes()[copy].flatMap { db.readings($0.diskId).last { $0.volumes.contains { $0.uuid == copy } } }?.volumes.first { $0.uuid == copy }?.freeBytes
+        func known(_ u: String) -> Int64? {
+            db.volumes()[u].flatMap { db.readings($0.diskId).last { $0.volumes.contains { $0.uuid == u } } }?.volumes.first { $0.uuid == u }?.freeBytes
+        }
         return SyncJobsView(jobs: FreeFileSync.jobs(primary: files, lists: lists), blocked: blocked, from: p?.mount, to: c?.mount,
-                            freeBytes: c?.freeBytes ?? known, freeIsLive: c != nil)
+                            freeBytes: c?.freeBytes ?? known(copy), freeIsLive: c != nil,
+                            primaryFreeBytes: p?.freeBytes ?? known(primary), primaryFreeIsLive: p != nil)
     }
 
     /// Write one job for the drives as they are mounted now and open it. FreeFileSync starts nothing by itself.
