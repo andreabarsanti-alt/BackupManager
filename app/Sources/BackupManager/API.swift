@@ -29,8 +29,9 @@ import AppKit
 ///   GET    /api/copies                     {copies: 1|2|3+} files by number of copies; for 3+ what can be deleted
 ///   POST   /api/copies/job                 {list, reveal} write a FreeFileSync job deleting one target's files, open it
 ///   POST   /api/folders/<id>/job           {elsewhere, reveal} FreeFileSync job copying a Mac folder's missing files
-///   GET    /api/layout                     your Super drive folders and placements
-///   POST   /api/layout                     {op: mkdir|rename|move|rmdir {path,name,to} | place {source,volume,target,merge} | unplace {id}}
+///   GET    /api/layout                     the Super drive's rules, moved folders and your own folders
+///   POST   /api/layout                     {op: rules {rules} | move|merge {path,to} | rename {path,name} | mkdir|rmdir {path} | unmove {from} | clear}
+///   POST   /api/layout/preview             {rules} → what these rules would change, nothing saved
 ///   GET    /api/folders                    Mac folders to back up, with backup status
 ///   POST   /api/folders/add                folder picker; DELETE /api/folders/<id> removes from the list (files untouched)
 ///   GET    /api/folders/<id>/status        files with / without a copy on a drive    (scan: POST /api/volumes/<id>/scan)
@@ -413,6 +414,7 @@ final class API {
         var mount: String?               // when connected now
         var lastScan: ScanRecord?
         var scanCount: Int
+        var space: SpaceCheck?           // used against listed, at the last complete scan
     }
 
     func contentView() -> [VolumeContentView] {
@@ -420,8 +422,12 @@ final class API {
         let mounted = Dictionary(Hardware.connected().flatMap(\.volumes).map { ($0.uuid, $0.mount) }, uniquingKeysWith: { a, _ in a })
         return db.volumes().values.map { v in
             let scans = db.scans(v.uuid)
+            // Older scans did not record the space used: the drive's last reading has it (not for one of several volumes, which can share space).
+            let reading = db.volumes().values.filter { $0.diskId == v.diskId }.count > 1 ? nil
+                : db.readings(v.diskId).last { $0.volumes.contains { $0.uuid == v.uuid } }?.volumes.first { $0.uuid == v.uuid }?.usedBytes
             return VolumeContentView(volume: v, diskLabel: disks[v.diskId]?.label ?? v.diskId, mount: mounted[v.uuid],
-                                     lastScan: scans.last, scanCount: scans.count)
+                                     lastScan: scans.last, scanCount: scans.count,
+                                     space: Space.check(scans.last { $0.status == "complete" }, used: reading))
         }.sorted { ($0.diskLabel, $0.volume.name) < ($1.diskLabel, $1.volume.name) }
     }
 
@@ -530,6 +536,15 @@ final class API {
                 }
                 do { try self.db.saveFileList(uuid, r.files) }
                 catch { rec.status = "failed"; rec.message = "Could not save the file list: \(error.localizedDescription)" }
+                // Much more used than listed: find where it is.
+                if t.device != "mac", let used = Space.used(mv.mount) {
+                    rec.usedBytes = used
+                    if Space.large(used - bytes, used: used) {
+                        rec.unlisted = Space.measure(mv.mount, r.unwalked,
+                                                     shouldStop: { self.jobsLock.lock(); defer { self.jobsLock.unlock() }; return self.stopRequested.contains(key) },
+                                                     progress: { n, name in self.updateJob(key) { $0.detail = "Measuring the space not listed: \(n) items · \(name)" } })
+                    }
+                }
             }
             var problems: [String] = []
             do { try self.db.addScan(uuid, rec) }
@@ -628,38 +643,84 @@ final class API {
     }
 
     private var superCache: (key: String, tree: SuperTree)?
-    func superTree() throws -> SuperTree {
+    /// The folders the rules make (before the moves), and the dates taken that PhotoCatalog knows.
+    private var madeCache: (key: String, folders: Set<String>)?
+    private var takenCache: (key: String, dates: TakenDates)?
+
+    private func superVolumes() -> [String] {
+        (Array(db.volumes().keys) + Array(db.folders().keys)).filter { db.fileListStamp($0) != nil }.sorted()
+    }
+    /// Every scanned volume's files. A Mac folder joins under its own name (its top-level files then have the folder as
+    /// parent, as on a drive).
+    private func superLists(_ vols: [String]) throws -> [(files: [FileEntry], macRoot: String?)] {
         let folders = db.folders()
-        let vols = (Array(db.volumes().keys) + Array(folders.keys)).filter { db.fileListStamp($0) != nil }.sorted()
-        let key = vols.map { "\($0):\(db.fileListStamp($0)!.timeIntervalSince1970)" }.joined(separator: "|") + "|layout:\(db.layoutStamp())"
+        return try vols.map { id in
+            let files = try tree(id).files
+            guard let f = folders[id] else { return (files, nil) }
+            return (files.map { FileEntry(path: f.name + "/" + $0.path, size: $0.size, mtime: $0.mtime) }, f.path)
+        }
+    }
+    private func takenDates() -> TakenDates {
+        let key = TakenDates.stamp(beside: db.root)
+        treeLock.lock(); let c = takenCache; treeLock.unlock()
+        if let c, c.key == key { return c.dates }
+        let d = TakenDates(beside: db.root)
+        treeLock.lock(); takenCache = (key, d); treeLock.unlock()
+        return d
+    }
+
+    /// What other rules would change: files in another folder than now, and the files per top folder and type folder.
+    struct LayoutPreview: Encodable {
+        struct Row: Encodable { var folder: String; var before: Int; var after: Int }
+        struct Example: Encodable { var file: String; var before: String; var after: String }
+        var files: Int; var changed: Int; var rows: [Row]; var examples: [Example]
+    }
+    func layoutPreview(_ rules: [LayoutRule]) throws -> LayoutPreview {
+        let l = db.layout(), mover = Mover(l.moves ?? []), lists = try superLists(superVolumes()), taken = takenDates()
+        let a = Sorter(l.activeRules).sort(lists, taken: taken), b = Sorter(rules).sort(lists, taken: taken)
+        var seen = Set<Int>(), changed = 0, before: [Substring: Int] = [:], after: [Substring: Int] = [:], examples: [LayoutPreview.Example] = []
+        func top(_ p: String) -> Substring { p.split(separator: "/", maxSplits: 2).count < 2 ? p[...] : p[..<(p.split(separator: "/", maxSplits: 2)[1].endIndex)] }
+        for (v, list) in lists.enumerated() {
+            for (i, f) in list.files.enumerated() where seen.insert(f.path.hashValue).inserted {       // the same path on a copy: once
+                before[top(a[v][i]), default: 0] += 1; after[top(b[v][i]), default: 0] += 1
+                guard a[v][i] != b[v][i] else { continue }
+                changed += 1
+                if changed % 97 == 1, examples.count < 12 { examples.append(.init(file: f.path, before: mover.map(a[v][i]), after: mover.map(b[v][i]))) }
+            }
+        }
+        let rows = Set(before.keys).union(after.keys).map { LayoutPreview.Row(folder: String($0), before: before[$0] ?? 0, after: after[$0] ?? 0) }
+        return LayoutPreview(files: seen.count, changed: changed, rows: rows.sorted { $0.folder < $1.folder }, examples: examples)
+    }
+    func superTree() throws -> SuperTree {
+        let vols = superVolumes()
+        let key = vols.map { "\($0):\(db.fileListStamp($0)!.timeIntervalSince1970)" }.joined(separator: "|") + "|layout:\(db.layoutStamp())|taken:\(TakenDates.stamp(beside: db.root))"
         treeLock.lock(); let cached = superCache; treeLock.unlock()
         if let c = cached, c.key == key { return c.tree }
         guard !vols.isEmpty else { throw AppError("No volume has been scanned yet.") }
-        // A Mac folder joins under its own name (its top-level files then have the folder as parent, as on a drive).
-        // Then each file goes to its place in your layout (data/layout.json).
-        let mapper = LayoutMapper(db.layout())
-        let lists = try vols.map { id -> (volume: String, files: [FileEntry], physical: [String?]) in
-            var files = try tree(id).files
-            if let f = folders[id] { files = files.map { FileEntry(path: f.name + "/" + $0.path, size: $0.size, mtime: $0.mtime) } }
-            guard !mapper.isEmpty else { return (id, files, []) }
-            var byFolder: [Substring: String] = [:]          // physical folder → layout folder (files share it)
-            var mapped: [FileEntry] = [], phys: [String?] = []
-            mapped.reserveCapacity(files.count); phys.reserveCapacity(files.count)
-            for f in files {
-                let slash = f.path.lastIndex(of: "/")
-                let parent = slash.map { f.path[..<$0] } ?? ""
-                let vp: String
-                if let c = byFolder[parent] { vp = c } else { vp = mapper.mapFolder(String(parent), volume: id); byFolder[parent] = vp }
-                let name = slash.map { f.path[f.path.index(after: $0)...] } ?? Substring(f.path)
-                let v = vp.isEmpty ? String(name) : vp + "/" + name
-                mapped.append(FileEntry(path: v, size: f.size, mtime: f.mtime))
-                phys.append(v == f.path ? nil : f.path)
+        // Each file goes to its place in the structure (data/layout.json): rules, then moved folders.
+        let layout = db.layout(), mover = Mover(layout.moves ?? []), lists = try superLists(vols)
+        let places = Sorter(layout.activeRules).sort(lists, taken: takenDates())
+        var made: Set<String> = [], shown: [String: String] = [:]
+        let mapped = lists.enumerated().map { v, list -> (volume: String, files: [FileEntry], physical: [String?]) in
+            var files: [FileEntry] = [], phys: [String?] = []
+            files.reserveCapacity(list.files.count); phys.reserveCapacity(list.files.count)
+            for (i, f) in list.files.enumerated() {
+                let p = places[v][i], folder: String
+                if let c = shown[p] { folder = c } else {
+                    folder = mover.map(p); shown[p] = folder
+                    var up = p
+                    while !up.isEmpty, made.insert(up).inserted { up = up.lastIndex(of: "/").map { String(up[..<$0]) } ?? "" }
+                }
+                let name = f.path.lastIndex(of: "/").map { f.path[f.path.index(after: $0)...] } ?? f.path[...]
+                files.append(FileEntry(path: folder.isEmpty ? String(name) : folder + "/" + name, size: f.size, mtime: f.mtime))
+                phys.append(f.path)
             }
-            return (id, mapped, phys)
+            return (vols[v], files, phys)
         }
         var diskOf = db.volumes().mapValues(\.diskId)
-        for f in folders.values { diskOf[f.id] = Machine.diskKey(f.machine) }
-        let t = SuperTree(lists, diskOf: diskOf, extraFolders: mapper.layout.folders)
+        for f in db.folders().values { diskOf[f.id] = Machine.diskKey(f.machine) }
+        let t = SuperTree(mapped, diskOf: diskOf, extraFolders: layout.folders)
+        treeLock.lock(); madeCache = (key, made); treeLock.unlock()
         treeLock.lock(); superCache = (key, t); treeLock.unlock()
         return t
     }
@@ -668,16 +729,12 @@ final class API {
     struct SuperFolderRow: Encodable {
         var name: String; var files: Int; var bytes: Int64; var newest: Int64; var single: Int; var singleBytes: Int64; var volumes: Int
         var bucketFiles: [Int]; var bucketBytes: [Int64]      // files with 1, 2, 3+ copies
-        var kind: String = "derived"     // user (your folder) | placed (shows a physical folder) | unsorted | derived
-        var source: String? = nil        // physical folder shown here (to place it elsewhere)
-        var sourceVolume: String? = nil
-        var placementId: String? = nil   // when this folder is where a placement appears
-        var sources: [[String]]? = nil   // all drive folders feeding it, [path, volume or ""], when more than one
+        var kind: String = "made"        // made (by the rules) | user (you made it) | moved (shown away from its place)
+        var movedFrom: String? = nil
     }
     struct Holding: Encodable { var uuid: String; var label: String; var size: Int64; var mtime: Int64; var physical: String? }
     struct SuperFileRow: Encodable { var name: String; var path: String; var size: Int64; var mtime: Int64; var holders: [Holding]; var copies: Int; var elsewhere: [String] }
     struct CopyBucket: Encodable { var copies: String; var files: Int; var bytes: Int64 }
-    struct LooseFiles: Encodable { var volume: String; var label: String; var files: Int; var bytes: Int64 }
     struct SuperFolderView: Encodable {
         var path: String
         var folder: SuperFolderRow
@@ -688,7 +745,6 @@ final class API {
         var distribution: [CopyBucket]?   // root only: files by number of copies
         var buckets: [CopyBucket]         // this folder: files by number of copies
         var filter: String                // "all", "1", "2", "3+"
-        var loose: [LooseFiles]? = nil    // in Unsorted: the loose files at the top of each volume (placeable)
     }
 
     private func superFileRow(_ t: SuperTree, _ i: Int, _ label: (String) -> String) -> SuperFileRow {
@@ -710,7 +766,7 @@ final class API {
         var hits: [Int] = [], bytes: Int64 = 0
         var bf = [0, 0, 0], bb: [Int64] = [0, 0, 0]
         for (i, e) in t.entries.enumerated() {
-            let p = e.path.lowercased()
+            let p = (e.path + "\n" + (e.holders[0].physical ?? "")).lowercased()      // also by where it really is
             guard !words.isEmpty, words.allSatisfy({ p.contains($0) }) else { continue }
             let b = min(max(t.copies[i], 1), 3) - 1, size = e.holders.map(\.size).max() ?? 0
             bf[b] += 1; bb[b] += size
@@ -736,32 +792,10 @@ final class API {
                            bucketFiles: n.bucketFiles, bucketBytes: n.bucketBytes)
         }
         let first = db.settings().showFirst
-        let mapper = LayoutMapper(db.layout()), userFolders = Set(mapper.layout.folders)
-        let allVolumes = Array(db.volumes().keys) + Array(db.folders().keys)
-        // Does a physical folder exist on any volume (so we do not place folders that are not there)?
-        let macFolders = db.folders()
-        func exists(_ path: String, _ volume: String?) -> Bool {
-            for v in volume.map({ [$0] }) ?? allVolumes {
-                if let f = macFolders[v] {
-                    guard path == f.name || path.hasPrefix(f.name + "/") else { continue }
-                    let rest = path == f.name ? "" : String(path.dropFirst(f.name.count + 1))
-                    if (try? tree(v))?.folders[rest] != nil { return true }
-                } else if (try? tree(v))?.folders[path] != nil { return true }
-            }
-            return false
-        }
+        let layout = db.layout(), userFolders = Set(layout.folders)
         func describe(_ r: inout SuperFolderRow, _ full: String) {
+            if let m = layout.moves?.first(where: { $0.to == full }) { r.kind = "moved"; r.movedFrom = m.from }
             if userFolders.contains(full) { r.kind = "user" }
-            if let s = mapper.source(of: full) {
-                r.source = s.path; r.sourceVolume = s.volume; r.placementId = s.placement?.id
-                if r.kind != "user" { r.kind = s.placement != nil ? "placed" : full.hasPrefix(LayoutMapper.unsorted + "/") ? "unsorted" : "derived" }
-            }
-            if r.kind == "derived" || r.kind == "placed" {
-                // The drive folders that really land here (several placements can share one root).
-                let all = mapper.sources(of: full, volumes: allVolumes).filter { exists($0.path, $0.volume) }
-                if let first = all.first { r.source = first.path; r.sourceVolume = first.volume }
-                if all.count > 1 { r.sources = all.map { [$0.path, $0.volume ?? ""] } }
-            }
         }
         let subs = f.subfolders.compactMap { n -> SuperFolderRow? in
             let full = path.isEmpty ? n : path + "/" + n
@@ -786,17 +820,11 @@ final class API {
             dist = ["1", "2", "3+"].map { CopyBucket(copies: $0, files: b[$0]?.0 ?? 0, bytes: b[$0]?.1 ?? 0) }
         }
         var current = row(path, f); describe(&current, path)
-        var loose: [LooseFiles]?
-        if path == LayoutMapper.unsorted {
-            var by: [String: (Int, Int64)] = [:]
-            for i in f.direct { for h in t.entries[i].holders { by[h.volume, default: (0, 0)].0 += 1; by[h.volume, default: (0, 0)].1 += h.size } }
-            loose = by.map { LooseFiles(volume: $0.key, label: label($0.key), files: $0.value.0, bytes: $0.value.1) }.sorted { $0.label < $1.label }
-        }
         return SuperFolderView(path: path, folder: current,
                                volumes: f.volumes.map { VolCount(uuid: $0.key, label: label($0.key), files: $0.value) }.sorted { ($0.files, $1.label) > ($1.files, $0.label) },
                                subfolders: subs, files: files, filesDirect: direct.count, distribution: dist,
                                buckets: (0..<3).map { CopyBucket(copies: ["1", "2", "3+"][$0], files: f.bucketFiles[$0], bytes: f.bucketBytes[$0]) },
-                               filter: bucket == nil ? "all" : filter, loose: loose)
+                               filter: bucket == nil ? "all" : filter)
     }
 
     // MARK: FreeFileSync jobs
@@ -1052,14 +1080,17 @@ final class API {
             git.commitData("Remove backup \(name)")
             return ok
         case ("GET", 1, "layout", _):
-            struct P: Encodable { var placement: Placement; var volumeLabel: String? }
-            struct R: Encodable { var folders: [String]; var placements: [P] }
+            struct R: Encodable { var rules: [LayoutRule]; var standard: Bool; var types: [String]; var fields: [String]; var moves: [LayoutMove]; var folders: [String] }
             let l = db.layout()
-            return try JSON.string(R(folders: l.folders, placements: l.placements.map { P(placement: $0, volumeLabel: $0.volume.map(volumeLabel)) }))
+            return try JSON.string(R(rules: l.activeRules, standard: l.rules == nil, types: Layout.types + ["any"], fields: Layout.fields.sorted(), moves: l.moves ?? [], folders: l.folders))
+        case ("POST", 2, "layout", _) where r[1] == "preview":
+            return try JSON.string(layoutPreview(try LayoutEdit.rules(body).map(Layout.checked) ?? Layout.standard))
         case ("POST", 1, "layout", _):
+            _ = try superTree()                               // the folders the rules make now
+            treeLock.lock(); let made = madeCache?.folders ?? []; treeLock.unlock()
             db.lock.lock(); defer { db.lock.unlock() }        // read, change and save as one step
             var l = db.layout()
-            let what = try LayoutEdit.apply(&l, op: body["op"] as? String ?? "", body, label: volumeLabel)
+            let what = try LayoutEdit.apply(&l, op: body["op"] as? String ?? "", body, made: made)
             try db.saveLayout(l)
             git.commitData("Super drive: \(what)")
             return ok

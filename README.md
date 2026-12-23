@@ -24,8 +24,10 @@ How it works inside (data files, rules, decisions): [docs/DESIGN.md](docs/DESIGN
 - **Mac folders**: folders on a Mac that need backing up. Each shows how many files have no copy on any drive yet, and
   which are on a drive only in a folder with a different name; a FreeFileSync job copies the missing ones to a drive you
   choose. Removing a folder from the list never touches the folder itself.
-- **Super drive**: all scanned volumes and Mac folders merged into one tree, with where each file is and how many copies
-  exist; files with only one are highlighted. **Arrange…** gives it your own folder structure (a view: drives are untouched).
+- **Super drive**: everything on the scanned volumes and Mac folders together, sorted by type: audio (artist, album), books
+  (author, title), photos and videos (year, month, event), documents. It shows where each file is and how many copies exist;
+  files with only one are highlighted. **Rules…** changes the structure, **Move folders…** is for exceptions (a view: drives
+  are untouched).
 - **Copies**: files with one copy, two, or more than two. For the last, FreeFileSync jobs that send the extra copies to
   the Trash: from a Mac or a drive outside a complete backup, or from one of two complete backups (you choose which).
 

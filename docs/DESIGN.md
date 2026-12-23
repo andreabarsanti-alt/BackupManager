@@ -96,7 +96,7 @@ what was observed when the user pressed Read. A **Mac folder** is stored like a 
 | `checksums/<volume UUID>.tsv` | SHA-256 of every file |
 | `backups.json` | Primary volumes and their copies |
 | `folders.json` | Mac folders to back up |
-| `layout.json` | Your Super drive folders |
+| `layout.json` | How the Super drive sorts files |
 | `settings.json` | Optional: `show_first` (default `["PHOTOS"]`) |
 
 ### disks.json: `{ "<disk id>": DiskRecord }`
@@ -148,7 +148,8 @@ tree from the paths.
 `scanned_at`, `duration_s`, `status` (complete | stopped | failed | update, see section 7), `device`, `mount`, `volume_name`,
 `files`, `bytes`, `folders`, `by_kind` {kind: {files, bytes}}, `skipped` {system, ds_store, apple_double, other_hidden, links,
 library_other: {files, bytes}}, `errors` (unreadable folders), `added` / `removed` / `modified` {files, bytes, examples (≤ 200
-paths)} versus the previous list. A stopped scan keeps the previous list.
+paths)} versus the previous list. A stopped scan keeps the previous list. `used_bytes`: space used on the volume; `unlisted`
+[{kind (trash | system | library), name, files, bytes, unreadable}]: where the space not listed is, when it is much.
 
 ### checksums/
 
@@ -172,14 +173,18 @@ before names existed). A replacement Mac may take an old Mac's name and with it 
 
 ### layout.json
 
-`folders` (your folders, also empty ones) and `placements` [{id, source (physical folder path, Mac folders start with their
-name), volume (optional: only that volume), target (one of your folders), merge}]. How they apply: section 6, Super drive.
+`rules` [{type, match, to}] (absent = the standard ones, `Layout.standard`), `moves` [{from, to}] (folders shown elsewhere) and
+`folders` (folders the user made, also empty). How they apply: section 6, Super drive.
 
 ## 5. Health
 
 **At each Read** (no drive I/O beyond what macOS already knows): I/O errors and retries, errors per GB read, time per read,
 kernel I/O-error messages in the macOS log, USB link below the enclosure's capability, hubs, hardware and volume changes, SMART
 details when smartmontools is installed.
+
+**After each scan** (`Space.swift`): the space used is compared with the files listed. When over 10 GB and over 5 % of it is not
+listed, the folders the scan did not walk (every account's Trash, system folders, libraries' previews) are measured, and the drive is
+on Watch for a large Trash, large system folders or space that nothing accounts for. For older scans the drive's last reading is used.
 
 **Started by the user:**
 - Filesystem check: `diskutil verifyVolume` per volume (only checks).
@@ -246,16 +251,29 @@ are looked up in other folders, so this index stays small.
 
 ### Super drive
 
-Every scanned volume and Mac folder merged into one tree by path (a Mac folder appears under its name). Each file shows the volumes
-holding it (versions that differ in size or date are flagged) and its number of copies; files with only one are highlighted, per
-folder.
+Every scanned volume and Mac folder in one structure, sorted by the app (`Sorter.swift`, `Layout.swift`). A view only: no file is
+opened and nothing on the drives changes. Each file shows where it really is and its number of copies; files with only one are
+highlighted, per folder.
 
-**Your layout** (Arrange…): a file goes to the most specific placement of its folder: `target/<folder name>/…`, or `target/…` when
-merged. With placements, anything not placed is under `Unsorted/<physical path>`. Loose files at the top of a volume are placed with
-`source: ""` and that volume, shown as a folder named "Loose files", the same for every drive, so the loose files of a primary and
-its copy placed in the same folder stay copies. Folders open in place (▾), so Unsorted and your folders can be seen and dragged
-between on one screen. Copies are counted on these layout paths, so merging a copy's folder into the primary's place makes them
-copies. A view only: nothing on the drives changes.
+**Rules** (Rules…): an ordered list; the first that fits a file's type and folder names says where it goes, e.g.
+`Photos/{year}/{month}/{event}`. A level whose field is unknown is left out; a file no rule fits goes to `Other/<path>`. Preview
+counts what would change before saving.
+
+- **Type**: from the extension, then the folder. Covers, booklets and logs go with their album, everything in a book folder with the
+  book, sidecars with their photo. All videos are videos, Live Photo clips too. Everything in a Final Cut or iMovie library is a
+  *project*, kept whole.
+- **Date**: PhotoCatalog's date taken when its data folder (`PhotoCatalogs`) is beside this one, matched by path and valid for every
+  copy of the file; else the date in the folder names, else in the file name, else the file's date. Dates before 1990 are not believed.
+- **Event**: the first telling folder name below the date, else below a folder such as Photos; camera folders and generic names
+  (`plain`) are skipped.
+- **Artist, album, author**: from the folder names (`Artist/Album`, `[1969] - Album - Artist`, `Artist - Album` when the artist is
+  known from other folders, Calibre's `Author/Title (id)`); else Unknown artist / Unknown author.
+
+**Moved folders** (Move folders…): exceptions. A folder made by the rules is shown elsewhere, renamed or merged into another; the
+longest matching path wins. Files that later land in it follow.
+
+Two different files can have the same name in one folder: both are listed. Copies are counted on the real paths, so rules and moves
+never change them.
 
 ### Copies tab
 

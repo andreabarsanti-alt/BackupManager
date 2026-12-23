@@ -209,11 +209,11 @@ enum Pairing {
     }
 }
 
-// MARK: - Super drive: every scanned volume merged into one tree by path
+// MARK: - Super drive: every scanned volume merged into one tree
 
 final class SuperTree {
     struct Holder { var volume: String; var size: Int64; var mtime: Int64; var physical: String? = nil }   // physical: path on the volume when it differs
-    struct Entry { var path: String; var holders: [Holder] }
+    struct Entry { var path: String; var holders: [Holder] }     // two different files can have the same path here
     struct Folder {
         var files = 0, bytes: Int64 = 0, newest: Int64 = 0
         var single = 0, singleBytes: Int64 = 0         // files with only one copy anywhere
@@ -246,15 +246,22 @@ final class SuperTree {
     /// `extraFolders`: folders to show even when empty (your layout folders).
     init(_ lists: [(volume: String, files: [FileEntry], physical: [String?])], diskOf: [String: String], extraFolders: [String] = []) {
         let total = lists.reduce(0) { $0 + $1.files.count }
-        var byPath: [String: Int] = [:]; byPath.reserveCapacity(total)
+        var byPath: [String: [Int]] = [:]; byPath.reserveCapacity(total)
         entries.reserveCapacity(total)
         var locations: [String: [Loc]] = [:]; locations.reserveCapacity(total)     // copy key → places
         for (vol, files, phys) in lists {
             for (n, f) in files.enumerated() {
                 let h = Holder(volume: vol, size: f.size, mtime: f.mtime, physical: phys.isEmpty ? nil : phys[n])
-                if let k = byPath[f.path] { entries[k].holders.append(h) }
-                else { byPath[f.path] = entries.count; entries.append(Entry(path: f.path, holders: [h])) }
-                locations[SuperTree.copyKey(f.path, f.size, f.mtime), default: []].append(Loc(volume: vol, path: f.path, physical: h.physical))
+                // Copies are counted on the real paths, whatever the structure.
+                let real = h.physical ?? f.path, key = SuperTree.copyKey(real, f.size, f.mtime)
+                // One entry for a file and its copies, or versions of it at the same real path; others keep their own.
+                let k = byPath[f.path]?.first { i in entries[i].holders.contains { o in
+                    let r = o.physical ?? entries[i].path
+                    return r == real || (o.size == f.size && o.mtime == f.mtime && SuperTree.copyKey(r, o.size, o.mtime) == key)
+                } }
+                if let k { entries[k].holders.append(h) }
+                else { byPath[f.path, default: []].append(entries.count); entries.append(Entry(path: f.path, holders: [h])) }
+                locations[key, default: []].append(Loc(volume: vol, path: f.path, physical: h.physical))
             }
         }
         copies = Array(repeating: 1, count: entries.count)
@@ -263,12 +270,12 @@ final class SuperTree {
         var direct: [String: Folder] = [:]
         for (i, e) in entries.enumerated() {
             let main = e.holders.max { $0.size < $1.size }!
-            let locs = locations[SuperTree.copyKey(e.path, main.size, main.mtime)] ?? []
+            let locs = locations[SuperTree.copyKey(main.physical ?? e.path, main.size, main.mtime)] ?? []
             let ownDisks = Set(e.holders.map { diskOf[$0.volume] ?? $0.volume })
             copies[i] = Set(locs.map { diskOf[$0.volume] ?? $0.volume }).count     // a copy counts only on another drive
             canonical[i] = !locs.contains { $0.path.utf8.lexicographicallyPrecedes(e.path.utf8) }
             let other = locs.filter { $0.path != e.path && !ownDisks.contains(diskOf[$0.volume] ?? $0.volume) }
-            if !other.isEmpty { elsewhere[i] = other.prefix(20).map { ($0.volume, $0.path) } }
+            if !other.isEmpty { elsewhere[i] = other.prefix(20).map { ($0.volume, $0.physical ?? $0.path) } }
             let parent = e.path.lastIndex(of: "/").map { String(e.path[..<$0]) } ?? ""
             var n = direct[parent] ?? Folder()
             n.files += 1; n.bytes += main.size; n.newest = max(n.newest, e.holders.map(\.mtime).max() ?? 0)

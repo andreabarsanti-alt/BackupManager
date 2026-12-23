@@ -55,6 +55,8 @@ struct ScanRecord: Codable {
     var added: ChangeSet?
     var removed: ChangeSet?
     var modified: ChangeSet?
+    var usedBytes: Int64?         // space used on the volume when it was scanned
+    var unlisted: [UnlistedPlace]?   // where the space not listed is, when it is much (Space.swift)
 }
 
 enum Kind {
@@ -94,11 +96,11 @@ enum Scanner {
 
     /// List every file under `mount`. `progress(files, bytes, folder)` is called every 2,000 files.
     static func scan(mount: String, shouldStop: () -> Bool, progress: (Int, Int64, String) -> Void)
-        -> (files: [FileEntry], skipped: Skipped, errors: [String], folders: Int, stopped: Bool) {
+        -> (files: [FileEntry], skipped: Skipped, errors: [String], folders: Int, stopped: Bool, unwalked: [String]) {
         var out: [FileEntry] = []
         var skipped = Skipped()
         var errors: [String] = []
-        var folders = 0
+        var folders = 0, unwalked: [String] = []      // unwalked: folders skipped whole
         // The enumerator reports fully resolved paths (e.g. /private/var/… for /var/…): use realpath for the prefix.
         let real = realpath(mount, nil).map { p -> String in defer { free(p) }; return String(cString: p) } ?? mount
         let root = URL(fileURLWithPath: real, isDirectory: true)
@@ -107,10 +109,10 @@ enum Scanner {
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { url, _ in
             if errors.count < 200 { errors.append(String(url.path.dropFirst(prefix.count))) }
             return true
-        }) else { return ([], skipped, ["Cannot list \(mount)"], 0, false) }
+        }) else { return ([], skipped, ["Cannot list \(mount)"], 0, false, []) }
         var bytes: Int64 = 0, n = 0
         for case let url as URL in e {
-            if n % 512 == 0 && shouldStop() { return (out, skipped, errors, folders, true) }
+            if n % 512 == 0 && shouldStop() { return (out, skipped, errors, folders, true, unwalked) }
             let rel = String(url.path.dropFirst(prefix.count))
             let parts = rel.split(separator: "/", omittingEmptySubsequences: true)
             guard let name = parts.last.map(String.init) else { continue }
@@ -119,7 +121,7 @@ enum Scanner {
             let isDir = v?.isDirectory == true
             if v?.isSymbolicLink == true { skipped.links.add(0); continue }
             // System folders: one item each, not walked.
-            if isDir && parts.count == 1 && systemNames.contains(name) { e.skipDescendants(); skipped.system.add(0); continue }
+            if isDir && parts.count == 1 && systemNames.contains(name) { e.skipDescendants(); skipped.system.add(0); unwalked.append(rel); continue }
             // System files: counted, not listed. Other hidden files are listed.
             if !isDir {
                 var bucket: WritableKeyPath<Skipped, Tally>?
@@ -136,12 +138,12 @@ enum Scanner {
                 func other(_ s: Int64) { var t = skipped.libraryOther ?? Tally(); t.add(s); skipped.libraryOther = t }
                 if isDir {
                     if inside.isEmpty {                                   // the library itself
-                        if isPreviews { e.skipDescendants(); other(0) } else { folders += 1 }
+                        if isPreviews { e.skipDescendants(); other(0); unwalked.append(rel) } else { folders += 1 }
                         continue
                     }
                     if inside.contains(where: Self.originalFolders.contains) { folders += 1; continue }
                     // Not (yet) in originals: skip known regenerable folders and anything deeper than two levels.
-                    if Self.regenerable.contains(inside.last!) || inside.last!.hasPrefix(".") || inside.count >= 3 { e.skipDescendants(); other(0); continue }
+                    if Self.regenerable.contains(inside.last!) || inside.last!.hasPrefix(".") || inside.count >= 3 { e.skipDescendants(); other(0); unwalked.append(rel); continue }
                     folders += 1; continue
                 }
                 if isPreviews || !inside.dropLast().contains(where: Self.originalFolders.contains) { other(size); continue }
@@ -152,7 +154,7 @@ enum Scanner {
             if n % 2000 == 0 { progress(n, bytes, parts.dropLast().joined(separator: "/")) }
         }
         out.sort { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
-        return (out, skipped, errors, folders, false)
+        return (out, skipped, errors, folders, false, unwalked)
     }
 
     // MARK: TSV

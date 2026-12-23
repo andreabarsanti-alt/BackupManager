@@ -430,6 +430,13 @@ func runCLI() -> Never {
         out(Out(files: r.files.count, folders: r.folders, skipped: r.skipped, errors: r.errors))
         print(Scanner.lines(r.files), terminator: ""); exit(0)
     }
+    // --print-space <volume>: space used, and what a scan leaves out (records nothing).
+    if let m = opt("--print-space") {
+        let r = Scanner.scan(mount: m, shouldStop: { false }, progress: { _, _, _ in })
+        struct Out: Encodable { var used: Int64?; var listed: Int64; var places: [UnlistedPlace]?; var errors: [String] }
+        out(Out(used: Space.used(m), listed: r.files.reduce(0) { $0 + $1.size }, places: Space.measure(m, r.unwalked, shouldStop: { false }, progress: { _, _ in }), errors: r.errors))
+        exit(0)
+    }
     // --print-checksums <folder> --data <folder>: checksum a folder the way a volume run does (test aid; uses id TEST).
     if let m = opt("--print-checksums"), let d = opt("--data") {
         let db = Database(root: URL(fileURLWithPath: d))
@@ -479,6 +486,13 @@ func runCLI() -> Never {
         }
         if args.contains("--read-all") { print("Read: " + (try api.read(device: nil)).joined(separator: ", ")); exit(0) }
         if args.contains("--print-drives") { out(api.drivesView()); exit(0) }
+        // --print-super: every file's place in the Super drive, one line per entry: place, copies, real path (test aid).
+        if args.contains("--print-super") {
+            let t = try api.superTree()
+            var text = ""
+            for (i, e) in t.entries.enumerated() { text += "\(e.path)\t\(t.copies[i])\t\(e.holders[0].physical ?? e.path)\n" }
+            FileHandle.standardOutput.write(Data(text.utf8)); exit(0)
+        }
         // --api /api/... : what the page receives for one request.
         if let path = opt("--api") {
             // --post '<json>' sends a POST with that body instead (used for testing on a scratch data folder).
@@ -498,7 +512,7 @@ func runCLI() -> Never {
 // Files in a data folder shared by several accounts must be writable by the group; git, started by the app, follows.
 umask(0o002)
 
-if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
+if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
 
 // An unknown command-line option must not open the app by accident (Finder and `open` pass none of these).
 if let o = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--") && $0 != "--route" }) { print("Unknown option \(o)"); exit(2) }

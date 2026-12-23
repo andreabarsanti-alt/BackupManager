@@ -12,7 +12,7 @@ let VIEW = {};
 let SUPER_FILTER = "all";
 let ARRANGE = false, MOVING = null;
 const EXPANDED = new Set();
-let PENDING = [];
+let PENDING = [];   // layout changes waiting to be applied together [{op, text, path, target}]
 let SUPER_SORT = { key: "name", dir: 1 };   // Super drive column sort; by name unless another column is clicked
 const SORT_KEYS = {
   name: x => (x.name || "").toLowerCase(), files: x => x.files ?? 0, bytes: x => x.bytes ?? x.size ?? 0,
@@ -20,16 +20,15 @@ const SORT_KEYS = {
   three: x => x.bucket_files ? x.bucket_files[2] : (x.copies >= 3 ? 1 : 0), volumes: x => typeof x.volumes === "number" ? x.volumes : (x.holders || []).length,
   newest: x => x.newest ?? x.mtime ?? 0,
 };
-/// Sort rows by the chosen column; names in natural order (2 before 10) also break ties. Unsorted stays last.
+/// Sort rows by the chosen column; names in natural order (2 before 10) also break ties.
 function sortRows(list) {
   const byName = (a, b) => (a.name || "").localeCompare(b.name || "", undefined, { numeric: true, sensitivity: "base" });
-  const k = SORT_KEYS[SUPER_SORT.key], d = SUPER_SORT.dir, last = x => x.name === "Unsorted" && x.source == null ? 1 : 0;
+  const k = SORT_KEYS[SUPER_SORT.key], d = SUPER_SORT.dir;
   return list.slice().sort((a, b) => {
-    if (last(a) !== last(b)) return last(a) - last(b);
     if (SUPER_SORT.key === "name") return byName(a, b) * d;
     const x = k(a), y = k(b); return (x < y ? -1 : x > y ? 1 : 0) * d || byName(a, b);
   });
-}   // Arrange: layout changes waiting to be applied together [{op, text, path, target}]
+}
 
 /// Queue a layout change (applied with "Apply changes").
 function queue(op, text, path, target) { PENDING.push({ op, text, path, target }); MOVING = null; render(); }
@@ -44,13 +43,13 @@ async function applyLayout(ops) {
   render();
 }
 const describeTarget = t => t ? t : "top level";
-/// The layout change that puts a folder item at `target` (every drive folder feeding it, when several).
-function placeOp(it, target, merge) {
-  const srcs = it.sources && it.sources.length > 1 ? it.sources : [[it.source, it.volume || ""]];
-  const ops = srcs.map(([source, volume]) => ({ op: "place", source, volume, target, merge }));
-  return ops.length === 1 ? ops[0] : { op: "batch", ops };
+const parentOf = p => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+/// Queue showing folder `path` inside `to`, or with `merge` its contents straight in it.
+function queueMove(path, to, merge) {
+  if (path === to || (!merge && parentOf(path) === to)) return;
+  queue({ op: merge ? "merge" : "move", path, to }, `${path} → ${describeTarget(to)}${merge ? " (merged)" : ""}`, path, to);
 }
-const placeText = (it, target, merge) => `${it.source === "" ? "Loose files" : it.path.replace(/^Unsorted\//, "")}${it.sources?.length > 1 ? ` (${it.sources.length} drive folders: ${it.sources.map(x => x[0]).join(", ")})` : ""} → ${describeTarget(target)}${merge ? " (merged)" : ""}`;   // Super drive folders opened in place (▾)   // Super drive: arrange mode; the folder whose "Move to…" picker is open   // Super drive: all | 1 | 2 | 3+ copies   // route data fetched on demand (folders, search, history): key → data | "loading" | {error}
+let RULES_EDIT = null, RULES_PREVIEW = null;   // the rules being edited (#/super/rules), and what they would change
 
 // ---------- formatting ----------
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -147,6 +146,9 @@ function verdict(v) {
     if (b.speed.random_ms_avg > a.speed.random_ms_avg * RULES.randomRise) add("warn", `Random access ${Math.round((b.speed.random_ms_avg / a.speed.random_ms_avg - 1) * 100)} % slower than the first test`, "D");
   }
 
+  // Space used that the file list does not show (after a scan)
+  for (const vol of v.volumes) for (const x of spaceNotes(CONTENT.find(c => c.volume.uuid === vol.uuid)?.space)) add(x.level, `${vol.name}: ${x.text}`, "E");
+
   // D. history
   const lat = v.readings.filter(x => x.io?.read_ops > 1000).map(x => msPerOp(x.io)).filter(x => x != null);
   if (lat.length >= 4 && msPerOp(io) != null && io.read_ops > 1000) {
@@ -167,6 +169,19 @@ function verdict(v) {
   const level = out.some(x => x.level === "bad") ? "bad" : out.some(x => x.level === "warn") ? "warn" : "ok";
   const order = { bad: 0, warn: 1, info: 2 };
   return { level, reasons: out.sort((a, b) => order[a.level] - order[b.level]) };
+}
+/// Space used but not in the file list (Space.swift): what to say about it.
+const placeName = p => p.kind === "trash" ? `Trash of account ${p.name.split("/").pop()}` : p.kind === "library" ? `previews and caches in ${p.name.split("/").pop()}` : p.name;
+function spaceNotes(s) {
+  if (!s || !s.large) return [];
+  const share = `${pct(s.gap, s.used)} % of the space used`;
+  if (!s.places) return [{ level: "warn", text: `${bytes(s.gap)} used but not in the file list (${share}): rescan to see where` }];
+  const out = [], sum = k => s.places.filter(p => p.kind === k).reduce((a, p) => a + p.bytes, 0), big = 1e10;
+  if (sum("trash") >= big) out.push({ level: "warn", text: `${bytes(sum("trash"))} in the Trash (${s.places.filter(p => p.kind === "trash" && p.bytes >= 1e9).map(p => `account ${p.name.split("/").pop()}: ${bytes(p.bytes)}`).join(", ")})` });
+  if (sum("system") >= big) out.push({ level: "warn", text: `${bytes(sum("system"))} in hidden system folders` });
+  if (s.unexplained > big && s.unexplained > s.used * 0.05) out.push({ level: "warn", text: `${bytes(s.unexplained)} used that cannot be accounted for: folders that cannot be opened, snapshots, or a filesystem to check` });
+  if (!out.length) out.push({ level: "info", text: `${bytes(s.gap)} used but not listed, mostly previews and caches in libraries` });
+  return out;
 }
 const VERDICT = { bad: ["bad", "At risk"], warn: ["warn", "Watch"], ok: ["ok", "Healthy"], unknown: ["", "Not read"] };
 const verdictPill = vd => pill(...VERDICT[vd.level]);
@@ -249,24 +264,30 @@ const ACTIONS = {
       if (confirm(`Apply ${PENDING.length} pending change${PENDING.length === 1 ? "" : "s"}?\n\nOK applies them; Cancel keeps arranging.`)) { ARRANGE = false; applyLayout(PENDING.map(p => p.op)); }
       return;
     }
-    ARRANGE = !ARRANGE; MOVING = null; if (ARRANGE) EXPANDED.add("Unsorted"); render();
+    ARRANGE = !ARRANGE; MOVING = null; render();
   },
   expand: b => { EXPANDED.has(b.path) ? EXPANDED.delete(b.path) : EXPANDED.add(b.path); render(); },
   moveOpen: b => { MOVING = MOVING === b.key ? null : b.key; render(); },
-  layout: b => { const op = JSON.parse(b.op); queue(op, b.text || "Remove placement", b.path || "", null); },
-  layoutDel: b => queue({ op: "rmdir", path: b.path }, `Delete folder ${b.path} (its placements back to Unsorted)`, b.path, null),
-  // Map an unplaced folder (or loose files) to the same place it has on the drive.
-  mapHere: b => {
-    const it = JSON.parse(b.item);
-    if (it.source === "") return queue({ op: "place", source: "", volume: it.volume, target: "", merge: true }, "Loose files → top level, as on the drive", it.path, "");
-    const parent = it.source.includes("/") ? it.source.slice(0, it.source.lastIndexOf("/")) : "";
-    queue(placeOp(it, parent, false), `${it.source} → same place as on the drive`, it.path, parent);
+  layoutDel: b => queue({ op: "rmdir", path: b.path }, `Delete folder ${b.path} (what was moved into it goes back)`, b.path, null),
+  unmove: b => queue({ op: "unmove", from: b.from }, `${b.from} back in place`, b.path, null),
+  layoutClear: () => {
+    if (!confirm("Put everything back in place?\n\nEvery moved or renamed folder goes back where the rules put it, and the folders you made are removed. The rules stay. Git keeps the old layout.")) return;
+    PENDING = []; applyLayout([{ op: "clear" }]);
   },
-  layoutClear: b => {
-    const all = b.scope === "all";
-    if (!confirm(all ? "Reset the Super drive layout?\n\nAll mappings AND all your folders are removed; everything shows as on the drives again. Git keeps the old layout."
-                     : "Remove all mappings?\n\nEvery placed folder goes back to Unsorted; folders created only for them go too, folders you made stay. Git keeps the old layout.")) return;
-    PENDING = []; applyLayout([{ op: "clear", scope: all ? "all" : "mappings" }]);
+  rulesOpen: () => { RULES_EDIT = RULES_PREVIEW = null; location.hash = "#/super/rules"; },
+  ruleAdd: () => { RULES_EDIT.unshift({ type: "photo", match: "", to: "" }); RULES_PREVIEW = null; render(); },
+  ruleDel: b => { RULES_EDIT.splice(+b.index, 1); RULES_PREVIEW = null; render(); },
+  ruleMove: b => { const i = +b.index, j = i + +b.by; if (j < 0 || j >= RULES_EDIT.length) return; [RULES_EDIT[i], RULES_EDIT[j]] = [RULES_EDIT[j], RULES_EDIT[i]]; RULES_PREVIEW = null; render(); },
+  rulesPreview: async () => {
+    BUSY = "Working out what would change"; render();
+    try { RULES_PREVIEW = await api("POST", "/api/layout/preview", { rules: RULES_EDIT }); ERR = ""; } catch (e) { ERR = e.message; }
+    BUSY = ""; render();
+  },
+  rulesSave: async () => { await applyLayout([{ op: "rules", rules: RULES_EDIT }]); if (!ERR) { RULES_EDIT = RULES_PREVIEW = null; location.hash = "#/super"; } },
+  rulesCancel: () => { RULES_EDIT = RULES_PREVIEW = null; ERR = ""; location.hash = "#/super"; },
+  rulesStandard: async () => {
+    if (!confirm("Go back to the standard rules?\n\nYour own rules are removed. Moved folders stay. Git keeps the old layout.")) return;
+    await applyLayout([{ op: "rules" }]); RULES_EDIT = RULES_PREVIEW = null; render();
   },
   pendingApply: () => applyLayout(PENDING.map(p => p.op)),
   pendingDiscard: () => { PENDING = []; render(); },
@@ -297,18 +318,16 @@ document.addEventListener("drop", e => {
   const t = e.target.closest?.("[data-drop]"); if (!t) return;
   e.preventDefault(); t.style.outline = "";
   let it; try { it = JSON.parse(e.dataTransfer.getData("text/plain")); } catch { return; }
-  if (t.dataset.drop === "#unsorted") {
-    if (it.placementId) queue({ op: "unplace", id: it.placementId }, `${it.path} back to Unsorted`, it.path, null);
-    else { ERR = it.kind === "user" ? "Your own folders are deleted with Delete, not moved to Unsorted." : "This folder is not placed on its own: remove the placement of the folder it came with (All placements)."; render(); }
-    return;
-  }
-  const to = t.dataset.drop === "/" ? "" : t.dataset.drop;
-  if (it.path === to) return;
-  if (it.kind === "user") queue({ op: "move", path: it.path, to }, `Move ${it.path} → ${describeTarget(to)}`, it.path, to);
   // Hold Option (⌥) while dropping to merge the folder's contents into the target instead of putting it inside.
-  else queue(placeOp(it, to, e.altKey), placeText(it, to, e.altKey), it.path, to);
+  queueMove(it.path, t.dataset.drop === "/" ? "" : t.dataset.drop, e.altKey);
 });
 
+// The rules being edited: keep what is typed; a preview no longer applies.
+document.addEventListener("input", e => {
+  const d = e.target.dataset; if (!d?.rule || !RULES_EDIT) return;
+  RULES_EDIT[+d.rule][d.field] = e.target.value;
+  if (RULES_PREVIEW) { RULES_PREVIEW = null; document.getElementById("rules-preview")?.remove(); }
+});
 document.addEventListener("submit", e => {
   const f = e.target, id = encodeURIComponent(f.dataset.id);
   e.preventDefault();
@@ -320,14 +339,11 @@ document.addEventListener("submit", e => {
   }
   if (f.dataset.form === "renamedir") {
     // Renaming changes paths: apply it right away, together with anything pending before it.
-    const ops = PENDING.map(p => p.op).concat([{ op: "rename", path: f.dataset.path, name: body.name }]);
-    applyLayout(ops).then(() => { location.hash = superHref(f.dataset.path.split("/").slice(0, -1).concat(body.name).join("/")); }); return;
+    const name = (body.name || "").trim();
+    applyLayout(PENDING.map(p => p.op).concat([{ op: "rename", path: f.dataset.path, name }])).then(() => { if (!ERR) location.hash = superHref(f.dataset.path.split("/").slice(0, -1).concat(name).join("/")); }); return;
   }
   if (f.dataset.form === "moveto") {
-    const it = JSON.parse(f.dataset.item);
-    body.to = (body.to || "").split("/").map(x => x.trim()).filter(Boolean).join("/");
-    if (it.kind === "user") queue({ op: "move", path: it.path, to: body.to }, `Move ${it.path} → ${describeTarget(body.to)}`, it.path, body.to);
-    else queue(placeOp(it, body.to, !!body.merge), placeText(it, body.to, !!body.merge), it.path, body.to);
+    queueMove(f.dataset.path, (body.to || "").split("/").map(x => x.trim()).filter(Boolean).join("/"), !!body.merge);
     return;
   }
   if (f.dataset.form === "supersearch") { location.hash = body.q ? "#/super/search/" + encodeURIComponent(body.q) : "#/super"; return; }
@@ -847,8 +863,13 @@ function volumePage(c, path) {
         <dt>Scanned</dt><dd>${when(s.scanned_at)} · ${dur(s.duration_s)}${s.status !== "complete" ? " · " + pill("warn", s.status) : ""}</dd>
         <dt>Files</dt><dd>${num(s.files)} in ${num(s.folders)} folders · ${bytes(s.bytes)}</dd>
         <dt>Not listed</dt><dd>${skipTxt || "nothing"}</dd>
+        ${c.space ? `<dt>Space used</dt><dd>${bytes(c.space.used)}${c.space.large ? ` · <span class="warnt">${bytes(c.space.gap)} not listed</span>` : ""}</dd>` : ""}
         <dt>Unreadable</dt><dd>${s.errors.length ? `<span class="warnt">${s.errors.length} folder(s)</span>` : "none"}</dd>
         <dt>History</dt><dd><a href="#/content/${uuid}/scans">${c.scan_count} scan${c.scan_count === 1 ? "" : "s"} →</a></dd></dl>
+        ${c.space?.large ? `<details open><summary>Where the space not listed is</summary>${c.space.places ? `<table>${c.space.places.filter(p => p.bytes >= 1e8 || p.unreadable).map(p =>
+          `<tr><td>${esc(placeName(p))}${p.unreadable ? ` <span class="sub">${num(p.unreadable)} folder${p.unreadable === 1 ? "" : "s"} could not be opened</span>` : ""}</td><td class="r num">${bytes(p.bytes)}</td></tr>`).join("")}
+          <tr><td>Not accounted for</td><td class="r num">${bytes(c.space.unexplained)}</td></tr></table>
+          <p class="sub">Finder shows and empties only your own account's Trash. Look at what is in the others before emptying them.</p>` : `<p class="sub">Rescan to measure it.</p>`}</details>` : ""}
         ${s.errors.length ? `<details><summary>Unreadable folders</summary><pre>${esc(s.errors.join("\n"))}</pre></details>` : ""}</div>
       <div class="card"><div class="lbl">Changed since the previous scan</div>${s.added ? ["added", "removed", "modified"].map(k =>
         `<details><summary>${k}: ${num(s[k].files)} files · ${bytes(s[k].bytes)}</summary>${s[k].examples.length ? `<pre>${esc(s[k].examples.join("\n"))}${s[k].files > s[k].examples.length ? "\n…" : ""}</pre>` : ""}</details>`).join("")
@@ -1018,79 +1039,90 @@ function superSearchPage(q) {
       return `<tr><td>${superFileCells(f)}</td><td class="sub"><a href="${superHref(dir)}">${esc(dir || "/")}</a></td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td></tr>`; }).join("")}</table></div>` : ""}`)}`;
 }
 
+/// The rules that sort the files (Super drive → Rules…).
+const TYPE_NAMES = { audio: "Audio", book: "Books", photo: "Photos", video: "Videos", project: "Video projects", document: "Documents", other: "Other", any: "Any file" };
+function rulesPage() {
+  return loadingOr(fetchView("layout", "/api/layout"), L => {
+    if (!RULES_EDIT) RULES_EDIT = L.rules.map(r => ({ ...r }));
+    const field = (i, k, ph) => `<input type="text" data-rule="${i}" data-field="${k}" value="${esc(RULES_EDIT[i][k])}" placeholder="${ph}" style="width:100%;box-sizing:border-box">`;
+    const P = RULES_PREVIEW;
+    return `<div class="crumbs"><a href="#/super">Super drive</a> <span>/ <b>Rules</b></span></div>
+    <p class="sub">Each file goes where the first rule that fits it says. A new kind of content is a new rule. Nothing on the drives changes.</p>
+    <div class="tw"><table><tr><th>Files</th><th>In a folder named</th><th>Go to</th><th></th></tr>
+      ${RULES_EDIT.map((r, i) => `<tr><td><select data-rule="${i}" data-field="type">${L.types.map(t => `<option value="${t}" ${t === r.type ? "selected" : ""}>${TYPE_NAMES[t] || t}</option>`).join("")}</select></td>
+        <td>${field(i, "match", "any folder")}</td><td>${field(i, "to", "Photos/{year}/{month}")}</td>
+        <td class="r" style="white-space:nowrap">${btn("↑", { act: "ruleMove", index: i, by: -1 }, "mini")} ${btn("↓", { act: "ruleMove", index: i, by: 1 }, "mini")} ${btn("✕", { act: "ruleDel", index: i }, "mini")}</td></tr>`).join("")}</table></div>
+    <div class="btns">${btn("Add rule", { act: "ruleAdd" })}${btn("Preview", { act: "rulesPreview" }, P ? "" : "primary")}${btn("Save rules", { act: "rulesSave" }, P ? "primary" : "")}${btn("Cancel", { act: "rulesCancel" })}${L.standard ? "" : btn("Standard rules", { act: "rulesStandard" }, "danger")}</div>
+    ${P ? `<div class="job" id="rules-preview"><div class="hd"><b>${num(P.changed)} of ${num(P.files)} files would be in another folder</b></div>
+      ${P.changed ? `<table><tr><th>Folder</th><th class="r">Now</th><th class="r">With these rules</th></tr>${P.rows.filter(x => x.before !== x.after).map(x => `<tr><td>${esc(x.folder)}</td><td class="r num">${num(x.before)}</td><td class="r num">${num(x.after)}</td></tr>`).join("")}</table>
+      <details><summary>Examples</summary><table>${P.examples.map(x => `<tr><td class="sub">${esc(x.file)}</td><td>${esc(x.before)} → <b>${esc(x.after)}</b></td></tr>`).join("")}</table></details>` : ""}</div>` : ""}
+    <p class="sub"><b>In a folder named</b>: words or names separated by <b>;</b> — <b>*</b> stands for anything, <b>*.gpx</b> for files with that extension; empty = any folder.<br>
+      <b>Fields</b>: {year} {month} {event} · {artist} {album} · {author} {title} · {library} · {path} (all the original folders) · {folder} (the named folder and what is below it) · {inside} (only what is below it). A level whose field is not known is left out.</p>`;
+  });
+}
+
 function superPage(h) {
   if (h.startsWith("#/super/search/")) return superSearchPage(decodeURIComponent(h.slice(15)));
+  if (h.startsWith("#/super/rules")) return rulesPage();
   const path = h.startsWith("#/super/f/") ? h.slice(10).split("/").map(decodeURIComponent).join("/") : "";
   const v = fetchView(`super:${SUPER_FILTER}:${path}`, `/api/super/folder/${segs(path)}`, { copies: SUPER_FILTER });
   const href = superHref;
-  const inUnsorted = p => p === "Unsorted" || p.startsWith("Unsorted/");
-  const dropAttr = p => ARRANGE && !inUnsorted(p) ? ` data-drop="${esc(p || "/")}"` : "";
+  const dropAttr = p => ARRANGE ? ` data-drop="${esc(p || "/")}"` : "";
   const crumbs = [`<a href="${href("")}"${dropAttr("")}>Super drive</a>`].concat(path ? path.split("/").map((p, i, a) =>
     i === a.length - 1 ? `<span>/ <b>${esc(p)}</b></span>` : `<a href="${href(a.slice(0, i + 1).join("/"))}"${dropAttr(a.slice(0, i + 1).join("/"))}>/ ${esc(p)}</a>`) : []).join(" ");
   const L = ARRANGE ? fetchView("layout", "/api/layout") : null;
   const pendingNew = PENDING.filter(p => p.op.op === "mkdir").map(p => p.op.path);
-  // Suggestions for Move…: your folders, pending new ones, and every folder seen in the Super drive (not Unsorted).
+  // Suggestions for Move…: your folders, pending new ones, and every folder seen so far.
   const seen = [];
   for (const [k, val] of Object.entries(VIEW)) {
     if (!k.startsWith("super:") || !val || !val.subfolders) continue;
     const base = val.path || "";
-    if (base && !inUnsorted(base)) seen.push(base);
-    for (const f of val.subfolders) { const full = base ? base + "/" + f.name : f.name; if (!inUnsorted(full)) seen.push(full); }
+    if (base) seen.push(base);
+    for (const f of val.subfolders) seen.push(base ? base + "/" + f.name : f.name);
   }
-  const targets = [""].concat([...new Set((L?.folders || []).concat(pendingNew, seen))].sort());
-  const item = (f, full) => f.kind === "user" ? { kind: "user", path: full, placementId: f.placement_id || "" }
-    : f.source != null ? { kind: "src", source: f.source, volume: f.source_volume || "", path: full, placementId: f.placement_id || "", sources: f.sources || null } : null;
-  const mover = (it, key) => MOVING !== key ? "" : `<tr><td colspan="9" style="background:var(--bg)"><form data-form="moveto" data-item="${esc(JSON.stringify(it))}" class="btns" style="margin:0">
-      Move <b>${esc(it.source === "" ? "the loose files" : key.split("/").pop())}</b> to
+  const targets = [...new Set((L?.folders || []).concat(pendingNew, seen))].sort();
+  const mover = full => MOVING !== full ? "" : `<tr><td colspan="9" style="background:var(--bg)"><form data-form="moveto" data-path="${esc(full)}" class="btns" style="margin:0">
+      Move <b>${esc(full.split("/").pop())}</b> to
       <input type="text" name="to" list="layout-targets" placeholder="folder path, empty = top level" style="max-width:320px" autofocus>
-      <datalist id="layout-targets">${targets.filter(t => t && (it.kind !== "user" || !(t === it.path || t.startsWith(it.path + "/")))).map(t => `<option value="${esc(t)}">`).join("")}</datalist>
-      ${it.kind === "user" ? "" : `<label><input type="checkbox" name="merge" value="1"> merge its contents into that folder</label>`}
-      <button class="primary">Move</button> ${btn("Cancel", { act: "moveOpen", key })}</form></td></tr>`;
-  const cur = v => v && v.folder;
+      <datalist id="layout-targets">${targets.filter(t => t !== full && !t.startsWith(full + "/")).map(t => `<option value="${esc(t)}">`).join("")}</datalist>
+      <label><input type="checkbox" name="merge" value="1"> merge its contents into that folder</label>
+      <button class="primary">Move</button> ${btn("Cancel", { act: "moveOpen", key: full })}</form></td></tr>`;
   const sortHead = (k, t, right) => `<th${right ? ' class="r"' : ""}><a href="#" data-act="superSort" data-key="${k}" title="Sort by ${t.toLowerCase()}" style="color:inherit">${t}${SUPER_SORT.key === k ? (SUPER_SORT.dir > 0 ? " ▲" : " ▼") : ""}</a></th>`;
   const pendingMark = full => {
-    const out = PENDING.filter(p => p.path === full), into = PENDING.filter(p => p.target != null && p.target === full);
-    return out.length ? (out[out.length - 1].target != null ? `→ ${describeTarget(out[out.length - 1].target)} · pending` : `${out[out.length - 1].op.op === "rmdir" ? "delete" : "unmap"} · pending`)
+    const out = PENDING.filter(p => p.path === full), into = PENDING.filter(p => p.target != null && p.target === full), o = out[out.length - 1];
+    return o ? (o.target != null ? `→ ${describeTarget(o.target)} · pending` : `${o.op.op === "rmdir" ? "delete" : "back in place"} · pending`)
       : into.length ? `+${into.length} pending` : "";
   };
   // Folder rows, with folders opened in place (▾) shown below their row, indented.
   const rows = (v, base, depth) => sortRows(v.subfolders).map(f => {
-    const full = base ? base + "/" + f.name : f.name, it = ARRANGE ? item(f, full) : null, open = EXPANDED.has(full);
-    const icon = f.kind === "user" ? "🗂️" : f.name === "Unsorted" && !base ? "📥" : "📁";
+    const full = base ? base + "/" + f.name : f.name, open = EXPANDED.has(full), mark = pendingMark(full);
+    const icon = f.kind === "user" ? "🗂️" : "📁";
     let children = "";
     if (open) {
       const cv = fetchView(`super:${SUPER_FILTER}:${full}`, `/api/super/folder/${segs(full)}`, { copies: SUPER_FILTER });
       children = cv == null ? `<tr><td colspan="9" class="sub" style="padding-left:${(depth + 1) * 22 + 28}px">Loading…</td></tr>`
-        : cv.error ? "" : rows(cv, full, depth + 1) + looseRows(cv, full, depth + 1)
-          + (cv.files_direct && !(full === "Unsorted" && cv.loose) ? `<tr><td colspan="9" class="sub" style="padding-left:${(depth + 1) * 22 + 28}px">${num(cv.files_direct)} file${cv.files_direct === 1 ? "" : "s"} directly in ${esc(f.name)} · <a href="${href(full)}">open</a></td></tr>` : "");
+        : cv.error ? "" : rows(cv, full, depth + 1)
+          + (cv.files_direct ? `<tr><td colspan="9" class="sub" style="padding-left:${(depth + 1) * 22 + 28}px">${num(cv.files_direct)} file${cv.files_direct === 1 ? "" : "s"} directly in ${esc(f.name)} · <a href="${href(full)}">open</a></td></tr>` : "");
     }
-    const unsortedDrop = ARRANGE && !base && f.name === "Unsorted" ? ` data-drop="#unsorted"` : "";
-    return `<tr class="link" data-href="${href(full)}"${it ? ` draggable="true" data-drag="${esc(JSON.stringify(it))}"` : ""}${dropAttr(full)}${unsortedDrop}>
-      <td style="padding-left:${depth * 22 + 10}px">${f.subfolders_hint === false ? "" : `<button class="mini" data-act="expand" data-path="${esc(full)}" title="${open ? "Close" : "Open here"}" style="border:0;background:none;padding:0 4px;margin:0;cursor:pointer">${open ? "▾" : "▸"}</button>`}${icon} ${esc(f.name)}${ARRANGE && f.placement_id ? ` <span class="sub">from ${esc(f.source || "(loose files)")}</span>` : ""}${ARRANGE && f.sources?.length > 1 ? ` <span class="sub" title="${esc(f.sources.map(x => x[0]).join("\n"))}">from ${f.sources.length} drive folders</span>` : ""}${it && f.kind === "unsorted" ? ` ${btn("Map here", { act: "mapHere", item: JSON.stringify(it) }, "mini")}` : ""}${it ? ` ${btn("Move…", { act: "moveOpen", key: full })}` : ""}${ARRANGE && f.kind === "user" ? ` ${btn("Delete", { act: "layoutDel", path: full }, "danger mini")}` : ""}${(m => m ? ` <span class="pill" style="background:var(--wab);color:var(--wa)">${esc(m)}</span>` : "")(pendingMark(full))}</td><td class="r num">${num(f.files)}</td><td class="r num">${bytes(f.bytes)}</td>
-      ${[0, 1, 2].map(b => `<td class="r num ${f.bucket_files[b] ? (b === 0 ? "badt" : "") : "sub"}">${f.bucket_files[b] ? `${num(f.bucket_files[b])}<div class="sub">${bytes(f.bucket_bytes[b])}</div>` : "–"}</td>`).join("")}<td class="r num">${f.volumes}</td><td class="sub">${mdate(f.newest)}</td></tr>${it ? mover(it, full) : ""}${children}`; }).join("");
-  // In Unsorted: the loose files at the top of each drive, placeable like a folder.
-  const looseRows = (v, base, depth) => base !== "Unsorted" || !v.loose ? "" : v.loose.map(x => {
-    const key = "Unsorted/#loose/" + x.volume, it = ARRANGE ? { kind: "src", source: "", volume: x.volume, path: key } : null;
-    return `<tr${it ? ` draggable="true" data-drag="${esc(JSON.stringify(it))}"` : ""}><td style="padding-left:${depth * 22 + 28}px">📄 Loose files at the top of ${esc(x.label)}${it ? ` ${btn("Map here", { act: "mapHere", item: JSON.stringify(it) }, "mini")} ${btn("Move…", { act: "moveOpen", key })}` : ""}</td>
-      <td class="r num">${num(x.files)}</td><td class="r num">${bytes(x.bytes)}</td><td colspan="5"></td></tr>${it ? mover(it, key) : ""}`; }).join("");
-  const arrangeBar = v => !ARRANGE ? "" : `<div class="job" style="margin:0 0 10px">
-      <div class="hd"><b>Arrange your Super drive</b><span class="sub">Drag folders onto folders or onto the path above, or use Move…; drop a placed folder on 📥 Unsorted to unmap it; <b>Map here</b> keeps an unplaced folder where it is on the drive. Changes wait in the bar at the bottom until you apply them. Hold ⌥ Option while dropping to merge a folder into the target. Nothing on the drives changes.</span></div>
-      ${inUnsorted(path) ? `<p class="sub">This is unsorted content: move its folders into your own folders.</p>` : `<form data-form="mkdir" data-base="${esc(path)}" class="btns" style="margin:6px 0 0"><input type="text" name="name" placeholder="New folder${path ? " in " + esc(path) : ""}" style="max-width:260px"><button>Create folder</button></form>`}
-      ${cur(v)?.kind === "user" ? `<form data-form="renamedir" data-path="${esc(path)}" class="btns" style="margin:6px 0 0"><input type="text" name="name" value="${esc(path.split("/").pop())}" style="max-width:260px"><button>Rename</button>${btn("Delete folder", { act: "layoutDel", path }, "danger")}</form>` : ""}
-      ${cur(v)?.placement_id ? `<p class="sub" style="margin:6px 0 0">Shows <b>${esc(cur(v).source)}</b> from ${cur(v).source_volume ? esc(D.volume_labels?.[cur(v).source_volume] || "one volume") : "every volume"}. ${btn("Remove placement (back to Unsorted)", { act: "layout", op: JSON.stringify({ op: "unplace", id: cur(v).placement_id }), text: `${cur(v).source || "Loose files"} back to Unsorted`, path })}</p>` : ""}
-      ${L && (L.placements?.length || L.folders?.length) ? `<div class="btns" style="margin:6px 0 0">${L.placements?.length ? btn(`Remove all ${L.placements.length} mappings`, { act: "layoutClear", scope: "mappings" }, "danger") : ""}${btn("Reset everything", { act: "layoutClear", scope: "all" }, "danger")}</div>` : ""}
-      ${L && L.placements?.length ? `<details style="margin-top:6px"><summary>All placements (${L.placements.length})</summary><table>${L.placements.map(x => `<tr><td class="mono" style="font-size:12px">${esc(x.placement.source)}${x.volume_label ? ` <span class="sub">(${esc(x.volume_label)})</span>` : ""}</td>
-        <td>→ ${esc(x.placement.target || "(top level)")}${x.placement.merge ? " (merged)" : ""}</td><td class="r">${btn("Remove", { act: "layout", op: JSON.stringify({ op: "unplace", id: x.placement.id }), text: `${x.placement.source || x.placement.name || "Loose files"} back to Unsorted` })}</td></tr>`).join("")}</table></details>` : ""}</div>`;
+    return `<tr class="link" data-href="${href(full)}"${ARRANGE ? ` draggable="true" data-drag="${esc(JSON.stringify({ path: full }))}"` : ""}${dropAttr(full)}>
+      <td style="padding-left:${depth * 22 + 10}px"><button class="mini" data-act="expand" data-path="${esc(full)}" title="${open ? "Close" : "Open here"}" style="border:0;background:none;padding:0 4px;margin:0;cursor:pointer">${open ? "▾" : "▸"}</button>${icon} ${esc(f.name)}${ARRANGE && f.moved_from ? ` <span class="sub">moved from ${esc(f.moved_from)}</span> ${btn("Put back", { act: "unmove", from: f.moved_from, path: full }, "mini")}` : ""}${ARRANGE ? ` ${btn("Move…", { act: "moveOpen", key: full }, "mini")}` : ""}${ARRANGE && f.kind === "user" ? ` ${btn("Delete", { act: "layoutDel", path: full }, "danger mini")}` : ""}${mark ? ` <span class="pill" style="background:var(--wab);color:var(--wa)">${esc(mark)}</span>` : ""}</td><td class="r num">${num(f.files)}</td><td class="r num">${bytes(f.bytes)}</td>
+      ${[0, 1, 2].map(b => `<td class="r num ${f.bucket_files[b] ? (b === 0 ? "badt" : "") : "sub"}">${f.bucket_files[b] ? `${num(f.bucket_files[b])}<div class="sub">${bytes(f.bucket_bytes[b])}</div>` : "–"}</td>`).join("")}<td class="r num">${f.volumes}</td><td class="sub">${mdate(f.newest)}</td></tr>${ARRANGE ? mover(full) : ""}${children}`; }).join("");
+  const arrangeBar = () => !ARRANGE ? "" : `<div class="job" style="margin:0 0 10px">
+      <div class="hd"><b>Move folders</b><span class="sub">For the exceptions to the rules: drag a folder onto another or onto the path above, or use Move…. Hold ⌥ Option while dropping to merge its contents into the target (e.g. two spellings of an artist). Changes wait at the bottom until you apply them. Nothing on the drives changes.</span></div>
+      <form data-form="mkdir" data-base="${esc(path)}" class="btns" style="margin:6px 0 0"><input type="text" name="name" placeholder="New folder${path ? " in " + esc(path) : ""}" style="max-width:260px"><button>Create folder</button></form>
+      ${path ? `<form data-form="renamedir" data-path="${esc(path)}" class="btns" style="margin:6px 0 0"><input type="text" name="name" value="${esc(path.split("/").pop())}" style="max-width:260px"><button>Rename this folder</button></form>` : ""}
+      ${L?.moves?.length ? `<details style="margin-top:6px"><summary>Moved folders (${L.moves.length})</summary><table>${L.moves.map(x => `<tr><td>${esc(x.from)}</td><td>→ ${esc(x.to)}</td><td class="r">${btn("Put back", { act: "unmove", from: x.from, path: x.to }, "mini")}</td></tr>`).join("")}</table></details>` : ""}
+      ${L?.moves?.length || L?.folders?.length ? `<div class="btns" style="margin:6px 0 0">${btn("Put everything back", { act: "layoutClear" }, "danger")}</div>` : ""}</div>`;
   return loadingOr(v, v => `
-    <div class="hd"><h2>Folders</h2>${btn(ARRANGE ? "Done arranging" : "Arrange…", { act: "arrange" }, ARRANGE ? "primary" : "")}</div>${superSearchBox()}<div class="crumbs">${crumbs}</div>${arrangeBar(v)}${superFilterBar(v.buckets)}
+    <div class="hd"><h2>Folders</h2><div class="btns" style="margin:0">${btn(ARRANGE ? "Done moving" : "Move folders…", { act: "arrange" }, ARRANGE ? "primary" : "")}${btn("Rules…", { act: "rulesOpen" })}</div></div>${superSearchBox()}<div class="crumbs">${crumbs}</div>${arrangeBar()}${superFilterBar(v.buckets)}
     <div class="tw"><table><tr><th><a href="#" data-act="superSort" data-key="name" title="Sort by name">Name${SUPER_SORT.key === "name" ? (SUPER_SORT.dir > 0 ? " ▲" : " ▼") : ""}</a> <span class="sub" style="font-weight:400">· ${num(v.folder.files)} ${SUPER_FILTER === "all" ? "files" : `files with ${SUPER_FILTER === "1" ? "only one copy" : SUPER_FILTER + " copies"}`} · ${bytes(v.folder.bytes)}</span></th>${[["files", "Files", 1], ["bytes", "Size", 1], ["one", "Only one copy", 1], ["two", "2 copies", 1], ["three", "3+ copies", 1], ["volumes", "Volumes", 1], ["newest", "Newest", 0]]
         .map(([k, t, right]) => sortHead(k, t, right)).join("")}</tr>
-      ${rows(v, path, 0)}${looseRows(v, path, 0)}
+      ${rows(v, path, 0)}
       ${sortRows(v.files).map(f => {
         return `<tr><td>${superFileCells(f)}</td>
           <td></td><td class="r num">${bytes(f.size)}</td>${[1, 2, 3].map(n => `<td class="r num ${n === 1 ? "badt" : ""}">${Math.min(f.copies, 3) === n ? "●" : ""}</td>`).join("")}<td class="r num">${f.holders.length}</td><td class="sub">${mdate(f.mtime)}</td></tr>`; }).join("")}</table>
       ${v.files_direct > v.files.length ? `<div class="empty">Showing the first ${num(v.files.length)} of ${num(v.files_direct)} files.</div>` : ""}</div>
-    <p class="sub">Every scanned volume and Mac folder merged into one tree. Use <b>Arrange…</b> to give it your own folder structure: 🗂️ your folders, 📁 folders from the drives, 📥 what is not placed yet.</p>`);
+    <p class="sub">Every scanned volume and Mac folder in one structure, by type of content. <b>Rules…</b> changes how files are sorted; <b>Move folders…</b> is for the exceptions. Each file says where it really is.</p>`);
 }
 
 
@@ -1144,7 +1176,7 @@ function folderDetail(f) {
           <dt>With a copy on a drive</dt><dd>${tallyTxt(st.backed)}</dd>
           <dt>Only in a different folder</dt><dd class="${st.elsewhere.files ? "warnt" : ""}">${tallyTxt(st.elsewhere)}</dd>
           <dt>No copy on a drive</dt><dd class="${st.not_backed.files ? "badt" : ""}">${tallyTxt(st.not_backed)}</dd>
-          <dt>History</dt><dd><a href="#/folders/${encodeURIComponent(id)}/scans">${f.scan_count} scan${f.scan_count === 1 ? "" : "s"} →</a> · <a href="#/super/f/${segs(f.folder.name)}">open in Super drive →</a></dd></dl></div>
+          <dt>History</dt><dd><a href="#/folders/${encodeURIComponent(id)}/scans">${f.scan_count} scan${f.scan_count === 1 ? "" : "s"} →</a></dd></dl></div>
         <div class="card"><div class="lbl">Copies found on</div>${Object.keys(st.drives).length || Object.keys(st.elsewhere_drives).length ? `<table>${[...new Set([...Object.keys(st.drives), ...Object.keys(st.elsewhere_drives)])].sort((a, b) => (st.drives[b] || 0) - (st.drives[a] || 0) || (st.elsewhere_drives[b] || 0) - (st.elsewhere_drives[a] || 0)).map(d => `<tr><td>${esc(d)}</td><td class="r num">${st.drives[d] ? `${num(st.drives[d])} files` : "–"}</td><td class="r num sub">${st.elsewhere_drives[d] ? `+ ${num(st.elsewhere_drives[d])} in a different folder` : ""}</td></tr>`).join("")}</table>` : `<p class="sub">No drive has any of these files yet.</p>`}</div></div>
       <h2>By subfolder</h2><div class="tw"><table><tr><th>Subfolder</th><th class="r">Files</th><th class="r">Size</th><th class="r">In a different folder</th><th class="r">No copy on a drive</th></tr>
         ${Object.entries(st.subfolders).sort((a, b) => b[1][3] - a[1][3] || b[1][1] - a[1][1]).map(([n, t]) => `<tr><td>${n ? "📁 " + esc(n) : "(files in the folder itself)"}</td><td class="r num">${num(t[0])}</td><td class="r num">${bytes(t[1])}</td>
@@ -1187,7 +1219,7 @@ function copiesPage(h) {
   const fileTable = list => `<div class="tw"><table><tr><th>File</th><th class="r">Size</th><th>Date</th><th>On</th></tr>${list.map(f => `<tr><td>${esc(f.path)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td><td class="sub">${f.places.map(esc).join(" · ")}</td></tr>`).join("")}</table></div>`;
   const rowsTable = (head, rows) => `<div class="tw"><table><tr><th>${head}</th><th class="r">Files</th><th class="r">Size</th></tr>${rows.map(r => `<tr><td>${esc(r.name || "(top level)")}</td><td class="r num">${num(r.files)}</td><td class="r num">${bytes(r.bytes)}</td></tr>`).join("")}</table></div>`;
   return `${bar}${loadingOr(v, v => `
-    <p class="sub">Each file once: copies are the different drives holding it (same file name, in a folder with the same name, same size and date; your Super drive layout applies). A Mac counts as one drive. From the last scans: rescan before acting.</p>
+    <p class="sub">Each file once: copies are the different drives holding it (same file name, in a folder with the same name, same size and date, on the drives themselves). A Mac counts as one drive. From the last scans: rescan before acting.</p>
     ${filter === "1" ? `<p class="badt">These files exist on one drive only: losing that drive loses them.</p>` : filter === "2" ? `<p class="sub">Two copies: the usual backup (a primary and its copy), or a Mac folder and one drive.</p>` : ""}
     ${v.plan ? copiesPlan(v.plan) : ""}
     ${fold("cp:" + filter + ":places", `Where they are <span class="sub" style="font-weight:400">· ${tallyTxt(v.total)}</span>`, rowsTable("Drives", v.places))}
@@ -1231,7 +1263,7 @@ function helpPage() {
       "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan.",
       "<b>Mac folders</b>: folders on a Mac that need backing up, and which of their files have no copy on a drive yet.",
       "<b>Copies</b>: files with one copy, two, or more than two; for more than two, FreeFileSync jobs to delete the extra copies (from a Mac, from a drive outside the backup, or from one of two backups).",
-      "<b>Super drive</b>: everything merged into one tree, with the number of copies of each file."])}`)}
+      "<b>Super drive</b>: everything together, sorted by type (audio, books, photos, videos…), with the number of copies of each file."])}`)}
     ${sec("accounts", "Other accounts on this Mac", `<p>The app in <b>Applications</b> serves every account, and all accounts can use <b>one data folder</b>:
       ${code("/Users/Shared/BackupManagerData")}. What one account does, the other sees (press ⌘R to refresh).</p>${ol([
       `<b>Setting it up, once:</b> in one account, choose <b>Clone from GitHub…</b> and put the folder in ${code("/Users/Shared")}. The app makes it writable for the other accounts.`,
@@ -1280,7 +1312,7 @@ function helpPage() {
       "No format checks file contents for silent damage; that is what <b>checksums</b> (Health) are for."]))}
     ${sec("copies", "How copies are counted", ul([
       "<b>Super drive</b>: a file's copies are the number of different <b>physical drives</b> holding it with the same file name, in a folder with the same name, with the same size and date. Duplicates on the same drive do not count.",
-      "<b>Your Super drive layout</b> (Arrange…): folders are compared where you placed them. Merge the copy's folder into the primary's place and their files count as copies even if the folders have different names on the drives.",
+      "<b>The Super drive's structure</b> does not change the copies: they are always counted on the real folders of the drives.",
       "<b>Mac folders</b>: a file is backed up when a drive has it by the same rule; the folder's own name counts as the parent of its top-level files (a folder “Trip” matches PHOTOS/Trip on a drive). The same name, size and date in a folder with another name is shown as <b>in a different folder</b>, not as backed up; a renamed file is never a copy.",
       "<b>Backups</b>: a copy is compared path by path with its primary: identical, missing, different (size or date), moved (same name, size and date elsewhere), only on the copy.",
       "<b>Copies tab</b>: each file counted once. A backup is <b>complete</b> for a file when its primary and copy both hold it. With one, the file's copies on a Mac or on drives outside it can go; with two, you choose the backup to remove it from. Jobs list each file by name (never a whole folder), skip files inside libraries, and send them to the Trash.",
