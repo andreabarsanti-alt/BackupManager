@@ -898,10 +898,11 @@ function copyVerdict(c) {
   if (!c) return { cls: "", text: "not compared: scan both volumes" };
   if (c.content_differs?.files) return { cls: "bad", text: `${num(c.content_differs.files)} files have the same name, size and date but different content (checksums)` };
   if (c.only_primary.files) return { cls: "bad", text: `Incomplete: ${num(c.only_primary.files)} files (${bytes(c.only_primary.bytes)}) missing on the copy` };
-  if (c.different.files) return { cls: "warn", text: `${num(c.different.files)} files differ (size or date)` };
-  if (c.moved.files) return { cls: "warn", text: `Complete, but ${num(c.moved.files)} files are in other folders` };
+  // Every yellow reason is named, so that a large one does not hide a small one.
+  const extra = c.only_copy.files ? `${num(c.only_copy.files)} only on the copy` : "", moved = c.moved.files ? `${num(c.moved.files)} in other folders` : "";
+  if (c.different.files) return { cls: "warn", text: [`${num(c.different.files)} files differ (size or date)`, moved, extra].filter(Boolean).join(", ") };
   const ver = c.verified && c.verified.files === c.identical.files && c.identical.files ? ", verified by checksums" : "";
-  if (c.only_copy.files) return { cls: "warn", text: `Complete, but ${num(c.only_copy.files)} files are only on the copy${ver}` };
+  if (moved || extra) return { cls: "warn", text: `Complete, but not identical: ${[moved, extra].filter(Boolean).join(", ")}${ver}` };
   return { cls: "ok", text: "Identical copy" + ver };
 }
 const tallyTxt = t => `${num(t.files)} · ${bytes(t.bytes)}`;
@@ -920,7 +921,7 @@ function backupsPage(h) {
         const gap = x.primary.scanned && c.volume.scanned ? Math.abs(new Date(x.primary.scanned) - new Date(c.volume.scanned)) / DAY : 0;
         return `<tr class="${m ? "link" : ""}" ${m ? `data-href="#/backups/${encodeURIComponent(x.backup.id)}/${encodeURIComponent(c.volume.uuid)}"` : ""}>
           <td>Copy: <b>${esc(c.volume.label)}</b><div class="sub">scanned ${day(c.volume.scanned)}${gap > 30 ? ` · <span class="warnt">${Math.round(gap)} days apart from the primary's scan</span>` : ""}</div></td>
-          <td>${pill(v.cls, v.text)}${m ? `<div class="sub">identical ${tallyTxt(m.identical)}${m.moved.files ? " · moved " + tallyTxt(m.moved) : ""}${m.only_copy.files ? " · only on copy " + tallyTxt(m.only_copy) : ""}</div>` : ""}</td>
+          <td>${pill(v.cls, v.text)}${m ? `<div class="sub">identical ${tallyTxt(m.identical)}${m.moved.files ? ` · <span class="warnt">moved ${tallyTxt(m.moved)}</span>` : ""}${m.only_copy.files ? ` · <span class="warnt">only on copy ${tallyTxt(m.only_copy)}</span>` : ""}</div>` : ""}</td>
           <td class="r">${m ? "Compare →" : ""}</td></tr>`; }).join("")}</table></div>`).join("");
     const label = Object.fromEntries(b.volumes.map(v => [v.uuid, v.label]));
     const sugg = b.suggestions.map(x => `<tr><td><b>${esc(label[x.primary])}</b> → ${esc(label[x.copy])}<div class="sub">${esc(x.reason)}</div></td>
