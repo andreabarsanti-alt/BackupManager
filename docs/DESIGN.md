@@ -28,7 +28,7 @@ how healthy it looks), of every file on it, and of whether each file has a copy 
 | **Space is information, not health** | Fullness is shown, but does not make a drive unhealthy. |
 | **Files, not photos** | Content is file names, sizes, modification dates and checksums. No EXIF or other content metadata. |
 | **Libraries: only the originals** | Inside application libraries only `originals/` or `Masters/` (Photos, iPhoto, Aperture, Lightroom CC) and `Original Media/` (Final Cut, iMovie) are listed. Thumbnails, previews, caches and databases are counted as "library items that are not originals" without being walked; Lightroom previews (`.lrdata`) are skipped whole. Walking whole libraries on hard drives took very long, and the originals are what matters. |
-| **Hidden and system files are counted, not listed** | System folders at the root (`.Spotlight-V100`, `.fseventsd`, `.Trashes`, `$RECYCLE.BIN`, …) and hidden folders (`.git`, …) count as one item each and are not walked; `.DS_Store`, `._*`, other dot-files and symbolic links are counted per file. |
+| **Hidden files are listed, system files only counted** | A name starting with a dot can be real content (an album called "...Nothing Like the Sun"), so hidden files and folders are listed like any other. Only counted: system folders at the root (`.Spotlight-V100`, `.fseventsd`, `.Trashes`, `$RECYCLE.BIN`, …; one item each, not walked), `.DS_Store`, `._*`, FreeFileSync's own files (`.sync.ffs_db`, …; each drive has its own) and symbolic links. Inside libraries, hidden folders outside the originals are skipped. The Copies tab never suggests deleting hidden files. |
 | **PHOTOS first** | Top-level folders in `show_first` (`data/settings.json`) are listed first, the rest by size. |
 
 ## 3. Architecture
@@ -277,7 +277,7 @@ points, so they must be connected.
 |---|---|---|
 | *missing* | Backups | Left-only → copy, nothing else. Application libraries with missing files are included whole, since scans list only their originals |
 | *update* | Backups | Left newer → replace, old version to the Trash |
-| *moved* | Backups | The primary's path is copied and the old path on the copy goes to the Trash (exact names only) |
+| *moved* | Backups | The primary's path is copied and the old path on the copy goes to the Trash. Special characters (`;`, `*`…) become `?` in the filter; such a name is included only if its pattern matches no other scanned file or folder on either drive (`unambiguous`) |
 | *keep* | Backups | Files only on the copy: right-only → copied to the primary, nothing else. A library is copied whole, and only if the primary has none there and none of its files are elsewhere on the primary |
 | *remove* | Backups | The alternative to *keep*: right-only → Trash of the copy. Each file is listed by name, never a folder; files inside libraries and names that cannot be filtered exactly are left out |
 | *folder* | Mac folders | Copies the files with no copy (optionally also those in a different folder) to `/Volumes/NEW DRIVE/<folder name>`, a placeholder: the user picks the drive in FreeFileSync. Only adds; a folder whose files are all missing is one filter item |

@@ -13,12 +13,13 @@ extension Scanner {
     /// Whether a scan lists the file at `rel` (relative to the root): the rules of `scan`, for one path.
     static func lists(_ rel: String) -> Bool {
         let parts = rel.split(separator: "/", omittingEmptySubsequences: true)
-        guard let first = parts.first, !systemNames.contains(String(first)), !parts.contains(where: { $0.hasPrefix(".") }) else { return false }
+        guard let first = parts.first, let name = parts.last.map(String.init), !systemNames.contains(String(first)),
+              name != ".DS_Store", !name.hasPrefix("._"), !isSyncFile(name) else { return false }
         guard let li = parts.dropLast().firstIndex(where: { p in p.lastIndex(of: ".").map { libraryExtensions.contains(p[p.index(after: $0)...].lowercased()) } ?? false }) else { return true }
         if parts[li].lowercased().hasSuffix(".lrdata") { return false }
         for (depth, d) in parts[(li + 1)...].dropLast().map({ $0.lowercased() }).enumerated() {
             if originalFolders.contains(d) { return true }
-            if regenerable.contains(d) || depth >= 2 { return false }
+            if regenerable.contains(d) || d.hasPrefix(".") || depth >= 2 { return false }
         }
         return false
     }

@@ -17,6 +17,7 @@ struct SyncLists {
     var different: [(primary: FileEntry, copy: FileEntry)] = []
     var extra: [FileEntry] = []                       // only on the copy
     var copyLibraries: [String: Int] = [:]            // library on the copy → files listed in it
+    var copyFiles: [FileEntry] = []                   // every file on the copy
 }
 
 struct SyncJob: Encodable {
@@ -46,6 +47,38 @@ enum FreeFileSync {
         }
         if let l = chars.last, l.isWhitespace || l == ":" { chars[chars.count - 1] = "?"; exact = false }
         return ("/" + String(chars) + (folder ? "/" : ""), exact)
+    }
+
+    /// Of these paths, the ones whose filter item stands for that path only: exact names, and names with special
+    /// characters whose "?" matches no other file or folder in `all`. Upper and lower case count as the same, as in
+    /// FreeFileSync. For jobs that remove files.
+    static func unambiguous(_ paths: [String], among all: [[FileEntry]]) -> Set<String> {
+        var good = Set<String>(), check: [(path: String, pattern: [UInt8])] = []
+        for p in paths {
+            let i = item(p)
+            if i.exact { good.insert(p) }
+            // A replaced character longer than one byte is not trusted to a single "?".
+            else if i.text.utf8.count == p.utf8.count + 1 { check.append((p, Array(i.text.dropFirst().lowercased().utf8))) }
+        }
+        guard !check.isEmpty else { return good }
+        let q = UInt8(ascii: "?")
+        // Sorted, so that each pattern looks only at the paths sharing its beginning (up to the first "?").
+        let sorted = all.joined().map { (key: Array($0.path.lowercased().utf8), path: $0.path) }.sorted { $0.key.lexicographicallyPrecedes($1.key) }
+        for (path, pattern) in check {
+            let start = Array(pattern.prefix { $0 != q })
+            var lo = 0, hi = sorted.count
+            while lo < hi { let m = (lo + hi) / 2; if sorted[m].key.lexicographicallyPrecedes(start) { lo = m + 1 } else { hi = m } }
+            var alone = true
+            while alone, lo < sorted.count, sorted[lo].key.starts(with: start) {
+                let k = sorted[lo].key
+                // A match that ends at a "/" is a folder: the filter would take everything in it.
+                if k.count == pattern.count || (k.count > pattern.count && k[pattern.count] == UInt8(ascii: "/")),
+                   zip(pattern, k).allSatisfy({ $0 == q ? $1 != UInt8(ascii: "/") : $0 == $1 }), sorted[lo].path != path { alone = false }
+                lo += 1
+            }
+            if alone { good.insert(path) }
+        }
+        return good
     }
 
     static func library(_ path: String) -> String? {
@@ -109,8 +142,9 @@ enum FreeFileSync {
             out.append(job)
         }
         if !lists.moved.isEmpty {
-            // Exact names only here, because this job removes files from their old place.
-            let pairs = lists.moved.filter { item($0.primary.path).exact && item($0.copyPath).exact }
+            // Only names the filter cannot confuse with another file, because this job removes files from their old place.
+            let clear = unambiguous(lists.moved.flatMap { [$0.primary.path, $0.copyPath] }, among: [primary, lists.copyFiles])
+            let pairs = lists.moved.filter { clear.contains($0.primary.path) && clear.contains($0.copyPath) }
             let files = pairs.map(\.primary)
             var job = SyncJob(kind: "moved", title: "Match moved files",
                               intent: "The copy already has these files, in other folders: they were reorganised on the primary. This job gives the copy the same folders. It is tidying, not safety; skip it if you do not mind the difference.",
@@ -119,7 +153,7 @@ enum FreeFileSync {
                               include: Set(pairs.flatMap { [item($0.primary.path).text, item($0.copyPath).text] }).sorted())
             job.warnings.append("FreeFileSync copies the data again (it cannot recognise the move on a first run), and the Trash frees its space only when you empty it.")
             job.warnings.append("Matched by name, size and date, not by content.")
-            if pairs.count < lists.moved.count { job.warnings.append("\(lists.moved.count - pairs.count) file(s) with special characters in their names are left out.") }
+            if pairs.count < lists.moved.count { job.warnings.append("\(lists.moved.count - pairs.count) file(s) are left out: their names have special characters that FreeFileSync could confuse with other files.") }
             if !pairs.isEmpty { out.append(job) }
         }
         return out + extraJobs(primary: primary, lists: lists)

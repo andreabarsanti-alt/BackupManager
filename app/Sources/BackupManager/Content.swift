@@ -8,8 +8,8 @@ import Foundation
 ///
 /// Inside application libraries (Photos, iPhoto, Aperture, Lightroom, Final Cut, iMovie) only the
 /// originals are listed (originals/, Masters/, Original Media/); thumbnails, previews, caches and
-/// databases are skipped without being walked, and counted. Hidden and system folders are counted as
-/// one item each, not walked; hidden files are counted. See `Skipped`.
+/// databases are skipped without being walked, and counted. Hidden files and folders are listed like any other;
+/// only what macOS and FreeFileSync keep for themselves on each drive is left out, and counted. See `Skipped`.
 
 struct FileEntry {
     var path: String       // relative to the volume root, Unicode NFC
@@ -27,7 +27,7 @@ struct Skipped: Codable {
     var system = Tally()          // .Spotlight-V100, .fseventsd, .Trashes, $RECYCLE.BIN, … (items at the root, not walked)
     var dsStore = Tally()         // .DS_Store
     var appleDouble = Tally()     // ._name resource forks
-    var otherHidden = Tally()     // any other name starting with "."
+    var otherHidden = Tally()     // FreeFileSync's own files (until version 1.5.2: every other name starting with ".")
     var links = Tally()           // symbolic links (not followed)
     var libraryOther: Tally? = Tally()   // inside libraries, not originals: files seen + folders skipped (counted as items)
 }
@@ -81,6 +81,11 @@ enum Scanner {
                                            ".HFS+ Private Directory Data\r", ".journal", ".journal_info_block", ".vol",
                                            "$RECYCLE.BIN", "System Volume Information", ".apdisk", ".VolumeIcon.icns", ".com.apple.timemachine.donotpresent"]
 
+    /// FreeFileSync's own files: each drive has its own, so they are never part of a backup.
+    static func isSyncFile(_ name: String) -> Bool {
+        name.hasPrefix(".sync.ffs_") || name.hasPrefix("sync.ffs_") || name.hasSuffix(".ffs_tmp")
+    }
+
     static let libraryExtensions: Set<String> = ["photoslibrary", "photolibrary", "aplibrary", "lrdata", "lrlibrary", "fcpbundle", "imovielibrary"]
     static let originalFolders: Set<String> = ["originals", "masters", "original media"]
     /// Library folders that never hold originals: skipped at once.
@@ -113,19 +118,15 @@ enum Scanner {
             let size = Int64(v?.fileSize ?? 0)
             let isDir = v?.isDirectory == true
             if v?.isSymbolicLink == true { skipped.links.add(0); continue }
-            // System and hidden folders: one item each, not walked.
-            if isDir && (parts.count == 1 && systemNames.contains(name) || name.hasPrefix(".")) {
-                e.skipDescendants()
-                if parts.count == 1 && systemNames.contains(name) { skipped.system.add(0) } else { skipped.otherHidden.add(0) }
-                continue
-            }
-            // Hidden and system files: counted, not listed.
+            // System folders: one item each, not walked.
+            if isDir && parts.count == 1 && systemNames.contains(name) { e.skipDescendants(); skipped.system.add(0); continue }
+            // System files: counted, not listed. Other hidden files are listed.
             if !isDir {
                 var bucket: WritableKeyPath<Skipped, Tally>?
                 if parts.count == 1 && systemNames.contains(name) { bucket = \.system }
                 else if name == ".DS_Store" { bucket = \.dsStore }
                 else if name.hasPrefix("._") { bucket = \.appleDouble }
-                else if name.hasPrefix(".") { bucket = \.otherHidden }
+                else if isSyncFile(name) { bucket = \.otherHidden }
                 if let b = bucket { skipped[keyPath: b].add(size); continue }
             }
             // Inside an application library: only the originals.
@@ -140,7 +141,7 @@ enum Scanner {
                     }
                     if inside.contains(where: Self.originalFolders.contains) { folders += 1; continue }
                     // Not (yet) in originals: skip known regenerable folders and anything deeper than two levels.
-                    if Self.regenerable.contains(inside.last!) || inside.count >= 3 { e.skipDescendants(); other(0); continue }
+                    if Self.regenerable.contains(inside.last!) || inside.last!.hasPrefix(".") || inside.count >= 3 { e.skipDescendants(); other(0); continue }
                     folders += 1; continue
                 }
                 if isPreviews || !inside.dropLast().contains(where: Self.originalFolders.contains) { other(size); continue }

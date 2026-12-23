@@ -163,6 +163,7 @@ func compareVolumes(_ p: [FileEntry], _ c: [FileEntry], collect: ((SyncLists) ->
     }
     if let collect {
         lists.missing = stillP
+        lists.copyFiles = c
         lists.extra = onlyC.enumerated().filter { !usedCopy.contains($0.offset) }.map(\.element)
         for f in c { if let l = FreeFileSync.library(f.path) { lists.copyLibraries[l, default: 0] += 1 } }
         collect(lists)

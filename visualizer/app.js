@@ -831,7 +831,7 @@ function contentList() {
       : `<div class="empty">No volumes recorded yet: read a drive first.</div>`}</div>${legend()}
     <p class="sub">A scan lists every file with size and date (files are not opened). Inside application libraries
     (Photos, Aperture, Lightroom, Final Cut, iMovie) only the originals are listed; thumbnails, previews and caches are counted, not walked.
-    Hidden and system files are counted, not listed. Each scan is committed, so git keeps what changed.</p>`;
+    Hidden files are listed too; macOS system files and FreeFileSync's own are only counted. Each scan is committed, so git keeps what changed.</p>`;
 }
 
 function volumePage(c, path) {
@@ -840,7 +840,7 @@ function volumePage(c, path) {
   const crumbs = [`<a href="${folderHref(uuid, "")}">${esc(c.volume.name)}</a>`].concat(path ? path.split("/").map((p, i, a) =>
     i === a.length - 1 ? `<span>/ <b>${esc(p)}</b></span>` : `<a href="${folderHref(uuid, a.slice(0, i + 1).join("/"))}">/ ${esc(p)}</a>`) : []).join(" ");
   const sk = s?.skipped || {};
-  const skipTxt = s ? [["system", "system"], ["ds_store", ".DS_Store"], ["apple_double", "._ files"], ["other_hidden", "other hidden"], ["links", "links"], ["library_other", "library items that are not originals"]]
+  const skipTxt = s ? [["system", "system"], ["ds_store", ".DS_Store"], ["apple_double", "._ files"], ["other_hidden", "other hidden or FreeFileSync files"], ["links", "links"], ["library_other", "library items that are not originals"]]
     .filter(([k]) => sk[k]?.files).map(([k, n]) => `${num(sk[k].files)} ${n}${sk[k].bytes ? " (" + bytes(sk[k].bytes) + ")" : ""}`).join(" · ") : "";
   const top = !path && s ? `<div class="cols">
       <div class="card"><div class="lbl">Last scan</div><dl>
@@ -941,10 +941,16 @@ function backupsPage(h) {
 }
 
 /// FreeFileSync jobs for one copy: what each is for, what it does, and buttons to open it.
-function syncJobs(id, copy, extra) {
+function syncJobs(id, copy, m) {
   const url = `/api/backups/${encodeURIComponent(id)}/jobs/${encodeURIComponent(copy)}`;
   return `<h2>FreeFileSync jobs</h2>${loadingOr(fetchView(`syncjobs:${id}:${copy}`, url), v => {
-    if (!v.jobs.length) return `<p class="sub">${extra ? "No job for the files only on the copy: they are inside application libraries or have special characters in their names. Look at them yourself." : "No job needed: the copy has everything the primary has."}</p>`;
+    if (!v.jobs.length) {
+      // Differences without a job are named: "no job needed" is only for a copy with none.
+      const why = [m.different.files ? `${num(m.different.files)} files differ but are not newer on the primary.` : "",
+        m.moved.files ? `${num(m.moved.files)} files are in other folders on the copy, with special characters in their names that FreeFileSync could confuse with other files.` : "",
+        m.only_copy.files ? `${num(m.only_copy.files)} files are only on the copy, inside application libraries or with special characters in their names.` : ""].filter(Boolean);
+      return `<p class="sub">${why.length ? `No job for these differences; look at them yourself. ${why.join(" ")}` : "No job needed: the copy has everything the primary has."}</p>`;
+    }
     let free = v.free_bytes;
     return `<p class="sub">Open a job and FreeFileSync compares the two drives and lists every action. <b>Nothing is copied or deleted until you press Synchronize there.</b> Run numbered jobs in this order, then rescan the drives that changed.
       FreeFileSync will probably warn that the folders are "significantly different": that is expected, because a job contains only the files that differ. Check that the two drives are the right ones and go on.</p>
@@ -986,7 +992,7 @@ function compareView(b, id, copy) {
       <div class="tw"><table><tr><th></th>${cats.map(c => `<th class="r">${c[1]}</th>`).join("")}</tr>
         <tr><td><b>Whole volume</b></td>${cats.map(c => `<td class="r num ${m[c[0]].files && c[2] === "bad" ? "badt" : m[c[0]].files && c[2] === "warn" ? "warnt" : ""}">${m[c[0]].files ? tallyTxt(m[c[0]]) : "–"}</td>`).join("")}</tr>
         ${m.folders.map(f => `<tr><td>${esc(f.name || "(root files)")}</td>${cats.map(c => `<td class="r num ${f[c[0]].files && c[2] === "bad" ? "badt" : f[c[0]].files && c[2] === "warn" ? "warnt" : "sub"}">${f[c[0]].files ? tallyTxt(f[c[0]]) : "–"}</td>`).join("")}</tr>`).join("")}</table></div>
-      ${syncJobs(id, copy, m.only_copy.files)}
+      ${syncJobs(id, copy, m)}
       <h2>Files</h2>${["content_differs", "only_primary", "different", "moved", "only_copy"].map(k => list(k, m.examples[k] || [])).join("") || `<p class="sub">Nothing to list: the copy is identical.</p>`}`; })}`;
 }
 
@@ -1280,7 +1286,7 @@ function helpPage() {
       "<b>Copies tab</b>: each file counted once. A backup is <b>complete</b> for a file when its primary and copy both hold it. With one, the file's copies on a Mac or on drives outside it can go; with two, you choose the backup to remove it from. Jobs list each file by name (never a whole folder), skip files inside libraries, and send them to the Trash.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
-      "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed; hidden and system items are counted, not listed."]))}`;
+      "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed; hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;
 }
 
 load();

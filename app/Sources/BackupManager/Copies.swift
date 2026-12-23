@@ -93,7 +93,10 @@ extension API {
         func file(_ m: SuperTree.Multi) -> CopiesView.File {
             .init(path: m.locs[0].path, size: m.size, mtime: m.mtime, places: Set(m.locs.map { label($0.volume) }).sorted())
         }
-        func deletable(_ p: String) -> Bool { FreeFileSync.library(p) == nil && FreeFileSync.item(p).exact }
+        // Hidden files usually belong to something else (.git, settings): never suggested.
+        func deletable(_ p: String) -> Bool {
+            FreeFileSync.library(p) == nil && FreeFileSync.item(p).exact && !p.split(separator: "/").contains { $0.hasPrefix(".") }
+        }
         for m in t.multi {
             let held = Set(m.locs.map(\.volume))
             let complete = backups.filter { b in held.contains(b.primary) && b.copies.allSatisfy(held.contains) }
