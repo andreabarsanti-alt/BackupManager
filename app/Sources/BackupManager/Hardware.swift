@@ -124,8 +124,11 @@ enum Hardware {
             whole = w
         }
         let fs = try? FileManager.default.attributesOfFileSystem(forPath: mount)
-        let total = (fs?[.systemSize] as? NSNumber)?.int64Value ?? 0
+        var total = (fs?[.systemSize] as? NSNumber)?.int64Value ?? 0
         let free = (fs?[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+        // Volumes sharing an APFS container: macOS gives the container's size, and total − free counts the other
+        // volumes' data too. Take what this volume holds, and as its size the most it can grow to.
+        if let c = p["APFSContainerReference"] as? String, sharesContainer(c), let own = Space.used(mount) { total = own + free }
         let fsName = (p["FilesystemName"] as? String) ?? (p["FilesystemUserVisibleName"] as? String)
         let fsType = p["FilesystemType"] as? String
         let journaled: Bool? = fsType == "hfs" ? (fsName ?? "").contains("Journaled") : nil
@@ -137,6 +140,12 @@ enum Hardware {
             journaled: journaled, encrypted: encrypted, apfsContainer: p["APFSContainerReference"] as? String,
             mountedAt: ((try? FileManager.default.attributesOfItem(atPath: mount))?[.creationDate] as? Date).map(isoString),
             totalBytes: total, usedBytes: total - free, freeBytes: free))
+    }
+
+    /// Whether an APFS container (e.g. "disk5") has more than one volume, mounted or not (disk5s1, disk5s2; disk5s1s1 is a snapshot).
+    private static func sharesContainer(_ container: String) -> Bool {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? []
+        return names.filter { $0.hasPrefix(container + "s") && Int($0.dropFirst(container.count + 1)) != nil }.count > 1
     }
 
     private static func group(_ vols: [Found]) -> [DiskSnapshot] {

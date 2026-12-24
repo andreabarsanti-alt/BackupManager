@@ -426,8 +426,8 @@ func runCLI() -> Never {
     // --print-scan <folder>: list a folder the way a content scan does (records nothing).
     if let m = opt("--print-scan") {
         let r = Scanner.scan(mount: m, shouldStop: { false }, progress: { _, _, _ in })
-        struct Out: Encodable { var files: Int; var folders: Int; var skipped: Skipped; var errors: [String] }
-        out(Out(files: r.files.count, folders: r.folders, skipped: r.skipped, errors: r.errors))
+        struct Out: Encodable { var files: Int; var folders: Int; var skipped: Skipped; var errors: [String]; var damaged: [String] }
+        out(Out(files: r.files.count, folders: r.folders, skipped: r.skipped, errors: r.errors, damaged: r.damaged))
         print(Scanner.lines(r.files), terminator: ""); exit(0)
     }
     // --print-space <volume>: space used, and what a scan leaves out (records nothing).

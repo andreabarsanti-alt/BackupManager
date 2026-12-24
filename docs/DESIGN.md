@@ -127,7 +127,8 @@ physical disk.
 read time and latency in ns, counted by macOS since the disk was connected}, `smart` (smartmontools, optional), `log` {since,
 count, lines: kernel I/O-error messages for this disk since it was mounted, at most 24 h, not before the previous reading},
 `connection` {link speed, USB version, hubs, below_capability, summary}, `changes` [hardware or volume changes since the
-previous reading], `volumes` [{uuid, name, mount, device, mounted_at, total/used/free bytes}].
+previous reading], `volumes` [{uuid, name, mount, device, mounted_at, total/used/free bytes}]. For APFS volumes
+sharing a container, used is the volume's own data and total is used + free (the most it can grow to), not the container's size.
 
 ### checks/
 
@@ -147,7 +148,8 @@ tree from the paths.
 
 `scanned_at`, `duration_s`, `status` (complete | stopped | failed | update, see section 7), `device`, `mount`, `volume_name`,
 `files`, `bytes`, `folders`, `by_kind` {kind: {files, bytes}}, `skipped` {system, ds_store, apple_double, other_hidden, links,
-library_other: {files, bytes}}, `errors` (unreadable folders), `added` / `removed` / `modified` {files, bytes, examples (≤ 200
+library_other: {files, bytes}}, `errors` (unreadable folders), `damaged` (≤ 200 paths) and
+`damaged_count` (files named in a folder whose record cannot be read; absent when none), `added` / `removed` / `modified` {files, bytes, examples (≤ 200
 paths)} versus the previous list. A stopped scan keeps the previous list. `used_bytes`: space used on the volume; `unlisted`
 [{kind (trash | system | library), name, files, bytes, unreadable}]: where the space not listed is, when it is much.
 
@@ -183,8 +185,12 @@ kernel I/O-error messages in the macOS log, USB link below the enclosure's capab
 details when smartmontools is installed.
 
 **After each scan** (`Space.swift`): the space used is compared with the files listed. When over 10 GB and over 5 % of it is not
-listed, the folders the scan did not walk (every account's Trash, system folders, libraries' previews) are measured, and the drive is
-on Watch for a large Trash, large system folders or space that nothing accounts for. For older scans the drive's last reading is used.
+listed, the folders the scan did not walk (every account's Trash, system folders, libraries' previews) are measured, and a large
+Trash, large system folders or space that nothing accounts for are shown in yellow under the drive's space. This does not change the
+health verdict: it says nothing about the drive's condition. For older scans the drive's last reading is used.
+
+**During each scan**: macOS leaves files whose record is lost out of a folder's listing without an error, as if they were deleted. So
+each folder's names are counted against the files listed, and any name that cannot be read is reported as damaged.
 
 **Started by the user:**
 - Filesystem check: `diskutil verifyVolume` per volume (only checks).
@@ -215,7 +221,7 @@ Started per volume; covers the files of the volume's last scan, read with the ca
 
 Shown on Drives and Health. Rules in `visualizer/app.js` (`RULES`, `verdict`).
 - *At risk:* SMART failing, I/O errors at the last reading, reallocated/pending/uncorrectable sectors or media errors, SSD wear
-  ≥ 90 % or spare ≤ 10 %, unreadable areas or a failed surface read, filesystem problems, files changed silently or unreadable
+  ≥ 90 % or spare ≤ 10 %, damaged files at the last complete scan, unreadable areas or a failed surface read, filesystem problems, files changed silently or unreadable
   (checksums).
 - *Watch:* retries, log errors, link below capability, size/serial/enclosure/volume changes (another disk in the enclosure, not
   damage), CRC errors, temperature ≥ 50 °C, ≥ 40,000 power-on hours, reads 2× slower than the drive's own median, speed > 20 %

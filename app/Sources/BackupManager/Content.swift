@@ -56,6 +56,8 @@ struct ScanRecord: Codable {
     var removed: ChangeSet?
     var modified: ChangeSet?
     var usedBytes: Int64?         // space used on the volume when it was scanned
+    var damaged: [String]?        // files (at most 200) whose name is in a folder but whose record cannot be read: filesystem damage
+    var damagedCount: Int?
     var unlisted: [UnlistedPlace]?   // where the space not listed is, when it is much (Space.swift)
 }
 
@@ -96,11 +98,12 @@ enum Scanner {
 
     /// List every file under `mount`. `progress(files, bytes, folder)` is called every 2,000 files.
     static func scan(mount: String, shouldStop: () -> Bool, progress: (Int, Int64, String) -> Void)
-        -> (files: [FileEntry], skipped: Skipped, errors: [String], folders: Int, stopped: Bool, unwalked: [String]) {
+        -> (files: [FileEntry], skipped: Skipped, errors: [String], folders: Int, stopped: Bool, unwalked: [String], damaged: [String]) {
         var out: [FileEntry] = []
         var skipped = Skipped()
         var errors: [String] = []
         var folders = 0, unwalked: [String] = []      // unwalked: folders skipped whole
+        var walked = [""], given: [String: Int] = [:]  // folders walked, and how many items the enumerator gave for each
         // The enumerator reports fully resolved paths (e.g. /private/var/… for /var/…): use realpath for the prefix.
         let real = realpath(mount, nil).map { p -> String in defer { free(p) }; return String(cString: p) } ?? mount
         let root = URL(fileURLWithPath: real, isDirectory: true)
@@ -109,16 +112,18 @@ enum Scanner {
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { url, _ in
             if errors.count < 200 { errors.append(String(url.path.dropFirst(prefix.count))) }
             return true
-        }) else { return ([], skipped, ["Cannot list \(mount)"], 0, false, []) }
+        }) else { return ([], skipped, ["Cannot list \(mount)"], 0, false, [], []) }
         var bytes: Int64 = 0, n = 0
         for case let url as URL in e {
-            if n % 512 == 0 && shouldStop() { return (out, skipped, errors, folders, true, unwalked) }
+            if n % 512 == 0 && shouldStop() { return (out, skipped, errors, folders, true, unwalked, []) }
             let rel = String(url.path.dropFirst(prefix.count))
             let parts = rel.split(separator: "/", omittingEmptySubsequences: true)
             guard let name = parts.last.map(String.init) else { continue }
             let v = try? url.resourceValues(forKeys: Set(keys))
             let size = Int64(v?.fileSize ?? 0)
             let isDir = v?.isDirectory == true
+            given[parts.dropLast().joined(separator: "/"), default: 0] += 1
+            if isDir { walked.append(rel) }
             if v?.isSymbolicLink == true { skipped.links.add(0); continue }
             // System folders: one item each, not walked.
             if isDir && parts.count == 1 && systemNames.contains(name) { e.skipDescendants(); skipped.system.add(0); unwalked.append(rel); continue }
@@ -153,8 +158,39 @@ enum Scanner {
             bytes += size; n += 1
             if n % 2000 == 0 { progress(n, bytes, parts.dropLast().joined(separator: "/")) }
         }
+        let left = Set(unwalked)
+        var damaged: [String] = []
+        for (i, dir) in walked.enumerated() where !left.contains(dir) {
+            if i % 256 == 0 && shouldStop() { return (out, skipped, errors, folders, true, unwalked, []) }
+            damaged += unreadable(in: prefix + dir, given: given[dir] ?? 0).map { dir.isEmpty ? $0 : dir + "/" + $0 }
+        }
+        // A drive unplugged meanwhile is not a damaged one.
+        if access(prefix, F_OK) != 0 { damaged = [] }
         out.sort { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
-        return (out, skipped, errors, folders, false, unwalked)
+        return (out, skipped, errors, folders, false, unwalked, damaged.sorted())
+    }
+
+    /// Names in a folder whose file record cannot be read. The enumerator leaves them out without an error, so a damaged
+    /// filesystem looks like deleted files. Looked for only when the folder has more names than the enumerator gave.
+    private static func unreadable(in dir: String, given: Int) -> [String] {
+        func names() -> [String] {
+            guard let d = opendir(dir) else { return [] }       // already among the errors
+            defer { closedir(d) }
+            var out: [String] = []
+            while let e = readdir(d) {
+                let n = withUnsafePointer(to: &e.pointee.d_name) { $0.withMemoryRebound(to: CChar.self, capacity: Int(e.pointee.d_namlen) + 1) { String(cString: $0) } }
+                if n != "." && n != ".." { out.append(n) }
+            }
+            return out
+        }
+        func fails(_ n: String) -> Bool { var s = stat(); return lstat(dir + "/" + n, &s) != 0 }
+        let all = names()
+        guard all.count > given else { return [] }
+        let bad = all.filter(fails)
+        if bad.isEmpty { return [] }
+        // Deleted during the scan: the name is gone too when asked again.
+        let still = Set(names())
+        return bad.filter { still.contains($0) && fails($0) }
     }
 
     // MARK: TSV

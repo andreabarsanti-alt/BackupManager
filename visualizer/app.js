@@ -114,6 +114,12 @@ function verdict(v) {
     if (sm.power_on_hours >= RULES.powerOnWatch) add("warn", `${num(sm.power_on_hours)} power-on hours`, "C");
   }
 
+  // Found by the last complete scan: names whose file cannot be read
+  for (const vol of v.volumes) {
+    const n = CONTENT.find(c => c.volume.uuid === vol.uuid)?.damaged_count;
+    if (n) add("bad", `${vol.name}: ${num(n)} file${n > 1 ? "s" : ""} in the folders cannot be read: the filesystem is damaged. Do not write to it; run a filesystem check`, "B");
+  }
+
   // B. checks you started
   const latest = t => last(checks.filter(c => c.type === t));
   for (const vol of v.volumes) {
@@ -146,9 +152,6 @@ function verdict(v) {
     if (b.speed.random_ms_avg > a.speed.random_ms_avg * RULES.randomRise) add("warn", `Random access ${Math.round((b.speed.random_ms_avg / a.speed.random_ms_avg - 1) * 100)} % slower than the first test`, "D");
   }
 
-  // Space used that the file list does not show (after a scan)
-  for (const vol of v.volumes) for (const x of spaceNotes(CONTENT.find(c => c.volume.uuid === vol.uuid)?.space)) add(x.level, `${vol.name}: ${x.text}`, "E");
-
   // D. history
   const lat = v.readings.filter(x => x.io?.read_ops > 1000).map(x => msPerOp(x.io)).filter(x => x != null);
   if (lat.length >= 4 && msPerOp(io) != null && io.read_ops > 1000) {
@@ -170,7 +173,7 @@ function verdict(v) {
   const order = { bad: 0, warn: 1, info: 2 };
   return { level, reasons: out.sort((a, b) => order[a.level] - order[b.level]) };
 }
-/// Space used but not in the file list (Space.swift): what to say about it.
+/// Space used but not in the file list (Space.swift): what to say about it. Shown under the space, not part of the health verdict.
 const placeName = p => p.kind === "trash" ? `Trash of account ${p.name.split("/").pop()}` : p.kind === "library" ? `previews and caches in ${p.name.split("/").pop()}` : p.name;
 function spaceNotes(s) {
   if (!s || !s.large) return [];
@@ -183,6 +186,8 @@ function spaceNotes(s) {
   if (!out.length) out.push({ level: "info", text: `${bytes(s.gap)} used but not listed, mostly previews and caches in libraries` });
   return out;
 }
+const spaceNoteLines = uuid => spaceNotes(CONTENT.find(c => c.volume.uuid === uuid)?.space)
+  .map(x => `<div class="${x.level === "warn" ? "warnt" : "sub"}" style="font-size:12px">${esc(x.text)}</div>`).join("");
 const VERDICT = { bad: ["bad", "At risk"], warn: ["warn", "Watch"], ok: ["ok", "Healthy"], unknown: ["", "Not read"] };
 const verdictPill = vd => pill(...VERDICT[vd.level]);
 
@@ -410,10 +415,14 @@ function renderPage() {
   el.innerHTML = header(tab) + (disk ? detail(disk) : hist ? checkHistory(hist, histType) : hd ? healthDetail(hd) : tab === "health" ? healthOverview() : overview());
 }
 
-const spaceCell = r => {
+/// Space bar; dark when more than 90 % is used.
+const ubar = (used, tot) => `<div class="ubar${tot && used / tot > 0.9 ? " full" : ""}"><i style="width:${pct(used, tot)}%"></i></div>`;
+const spaceCell = (r, size) => {
   if (!r) return "–";
-  const used = r.volumes.reduce((a, x) => a + x.used_bytes, 0), tot = r.volumes.reduce((a, x) => a + x.total_bytes, 0);
-  return `<div class="ubar"><i style="width:${pct(used, tot)}%"></i></div><span class="sub">${bytes(tot - used)} free · ${pct(used, tot)}% used</span>`;
+  const used = r.volumes.reduce((a, x) => a + x.used_bytes, 0);
+  // Volumes sharing an APFS container each count the same free space: together they cannot exceed the drive.
+  const tot = Math.min(r.volumes.reduce((a, x) => a + x.total_bytes, 0), size || Infinity);
+  return `${ubar(used, tot)}<span class="sub">${bytes(tot - used)} free · ${pct(used, tot)}% used</span>`;
 };
 const serialText = d => d.serial || (d.enclosure?.serial_text ? d.enclosure.serial_text : d.enclosure?.serial) || "not reported";
 const encName = e => e ? [e.vendor, e.product].filter(Boolean).join(" ") : "";
@@ -437,7 +446,7 @@ function overview() {
       <td class="r num">${bytes(d.size_bytes)}</td><td>${mediaCell(v)}</td>
       <td>${v.volumes.length === 1 ? formatCell(v.volumes[0].filesystem, media(v).kind) : ""}</td>
       <td class="sub">${v.volumes.length > 1 ? `${v.volumes.length} volumes` : ""}</td>
-      <td class="num" style="min-width:140px">${spaceCell(r)}</td>
+      <td class="num" style="min-width:140px">${spaceCell(r, d.size_bytes)}${v.volumes.length === 1 ? spaceNoteLines(v.volumes[0].uuid) : ""}</td>
       <td><a href="#/health/${encodeURIComponent(d.id)}">${verdictPill(vd)}</a>${top ? `<div class="sub">${esc(top.text)}${vd.reasons.filter(x => x.level !== "info").length > 1 ? " …" : ""}</div>` : ""}</td>
       <td>${v.volumes.length === 1 ? rolePill(v.volumes[0].uuid) : ""}</td>
       <td class="r num">${speedCell(v)}</td>
@@ -446,7 +455,7 @@ function overview() {
         const rv = r?.volumes.find(y => y.uuid === x.uuid);
         return `<tr class="link" data-href="#/disk/${encodeURIComponent(d.id)}"><td style="padding-left:20px">${esc(x.name)}</td><td></td>
           <td class="r num sub">${bytes(x.size_bytes)}</td><td></td><td>${formatCell(x.filesystem, media(v).kind)}</td><td></td>
-          <td class="num">${rv ? `<div class="ubar"><i style="width:${pct(rv.used_bytes, rv.total_bytes)}%"></i></div><span class="sub">${bytes(rv.free_bytes)} free</span>` : `<span class="sub">not mounted</span>`}</td>
+          <td class="num">${rv ? `${ubar(rv.used_bytes, rv.total_bytes)}<span class="sub">${bytes(rv.free_bytes)} free</span>` : `<span class="sub">not mounted</span>`}${spaceNoteLines(x.uuid)}</td>
           <td></td><td>${rolePill(x.uuid)}</td><td></td><td></td><td></td></tr>`; }).join("") : ""}`;
   }).join("");
   return `<h2>Connected now ${D.connected.length > 1 ? btn("Read all", { act: "read" }) : ""}</h2>
@@ -540,7 +549,7 @@ function detail(v) {
     return `<tr><td><b>${esc(x.name)}</b><div class="sub mono">${esc(x.uuid)}</div></td>
       <td>${esc(fsShort(x.filesystem))}${x.case_sensitive ? " · case-sensitive" : ""}${x.encrypted ? " · encrypted" : ""}${(a => a.level ? `<div class="${a.level === "warn" ? "warnt" : "sub"}" style="font-size:12px">${esc(a.text)}</div>` : "")(formatAdvice(x.filesystem, media(v).kind))}</td>
       <td class="r num">${bytes(x.size_bytes)}</td>
-      <td class="num" style="min-width:140px">${rv ? `<div class="ubar"><i style="width:${pct(rv.used_bytes, rv.total_bytes)}%"></i></div><span class="sub">${bytes(rv.used_bytes)} used · ${bytes(rv.free_bytes)} free</span>` : "<span class='sub'>not in last read</span>"}</td>
+      <td class="num" style="min-width:140px">${rv ? `${ubar(rv.used_bytes, rv.total_bytes)}<span class="sub">${bytes(rv.used_bytes)} used · ${bytes(rv.free_bytes)} free</span>` : "<span class='sub'>not in last read</span>"}${spaceNoteLines(x.uuid)}</td>
       <td>${roleSelect(x.uuid)}</td>
       <td class="sub">${day(x.first_seen)}</td></tr>`;
   }).join("");
@@ -865,11 +874,13 @@ function volumePage(c, path) {
         <dt>Not listed</dt><dd>${skipTxt || "nothing"}</dd>
         ${c.space ? `<dt>Space used</dt><dd>${bytes(c.space.used)}${c.space.large ? ` · <span class="warnt">${bytes(c.space.gap)} not listed</span>` : ""}</dd>` : ""}
         <dt>Unreadable</dt><dd>${s.errors.length ? `<span class="warnt">${s.errors.length} folder(s)</span>` : "none"}</dd>
+        ${c.damaged_count ? `<dt>Damaged</dt><dd class="badt">${num(c.damaged_count)} file${c.damaged_count > 1 ? "s" : ""} cannot be read</dd>` : ""}
         <dt>History</dt><dd><a href="#/content/${uuid}/scans">${c.scan_count} scan${c.scan_count === 1 ? "" : "s"} →</a></dd></dl>
         ${c.space?.large ? `<details open><summary>Where the space not listed is</summary>${c.space.places ? `<table>${c.space.places.filter(p => p.bytes >= 1e8 || p.unreadable).map(p =>
           `<tr><td>${esc(placeName(p))}${p.unreadable ? ` <span class="sub">${num(p.unreadable)} folder${p.unreadable === 1 ? "" : "s"} could not be opened</span>` : ""}</td><td class="r num">${bytes(p.bytes)}</td></tr>`).join("")}
           <tr><td>Not accounted for</td><td class="r num">${bytes(c.space.unexplained)}</td></tr></table>
           <p class="sub">Finder shows and empties only your own account's Trash. Look at what is in the others before emptying them.</p>` : `<p class="sub">Rescan to measure it.</p>`}</details>` : ""}
+        ${c.damaged_count ? `<details open><summary>Damaged files</summary><p class="sub">Their names are in the folders, but the filesystem has lost the files: they were not deleted, though they count as removed. Recover them from another copy.</p><pre>${esc(c.damaged.join("\n"))}${c.damaged_count > c.damaged.length ? "\n…" : ""}</pre></details>` : ""}
         ${s.errors.length ? `<details><summary>Unreadable folders</summary><pre>${esc(s.errors.join("\n"))}</pre></details>` : ""}</div>
       <div class="card"><div class="lbl">Changed since the previous scan</div>${s.added ? ["added", "removed", "modified"].map(k =>
         `<details><summary>${k}: ${num(s[k].files)} files · ${bytes(s[k].bytes)}</summary>${s[k].examples.length ? `<pre>${esc(s[k].examples.join("\n"))}${s[k].files > s[k].examples.length ? "\n…" : ""}</pre>` : ""}</details>`).join("")

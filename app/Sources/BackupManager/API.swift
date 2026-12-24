@@ -415,19 +415,22 @@ final class API {
         var lastScan: ScanRecord?
         var scanCount: Int
         var space: SpaceCheck?           // used against listed, at the last complete scan
+        var damaged: [String]?           // files that could not be read at the last complete scan (at most 200)
+        var damagedCount: Int?
     }
 
     func contentView() -> [VolumeContentView] {
         let disks = db.disks()
         let mounted = Dictionary(Hardware.connected().flatMap(\.volumes).map { ($0.uuid, $0.mount) }, uniquingKeysWith: { a, _ in a })
         return db.volumes().values.map { v in
-            let scans = db.scans(v.uuid)
+            let scans = db.scans(v.uuid), complete = scans.last { $0.status == "complete" }
             // Older scans did not record the space used: the drive's last reading has it (not for one of several volumes, which can share space).
             let reading = db.volumes().values.filter { $0.diskId == v.diskId }.count > 1 ? nil
                 : db.readings(v.diskId).last { $0.volumes.contains { $0.uuid == v.uuid } }?.volumes.first { $0.uuid == v.uuid }?.usedBytes
             return VolumeContentView(volume: v, diskLabel: disks[v.diskId]?.label ?? v.diskId, mount: mounted[v.uuid],
                                      lastScan: scans.last, scanCount: scans.count,
-                                     space: Space.check(scans.last { $0.status == "complete" }, used: reading))
+                                     space: Space.check(complete, used: reading),
+                                     damaged: complete?.damaged, damagedCount: complete?.damagedCount)
         }.sorted { ($0.diskLabel, $0.volume.name) < ($1.diskLabel, $1.volume.name) }
     }
 
@@ -534,6 +537,7 @@ final class API {
                     let c = compareLists(old, r.files)
                     rec.added = c.added; rec.removed = c.removed; rec.modified = c.modified
                 }
+                if !r.damaged.isEmpty { rec.damaged = Array(r.damaged.prefix(200)); rec.damagedCount = r.damaged.count }
                 do { try self.db.saveFileList(uuid, r.files) }
                 catch { rec.status = "failed"; rec.message = "Could not save the file list: \(error.localizedDescription)" }
                 // Much more used than listed: find where it is.
@@ -552,6 +556,7 @@ final class API {
             var msg = "Scan \(self.volumeLabel(uuid)): \(rec.files) files"
             if let a = rec.added, let rm = rec.removed, let m = rec.modified { msg += ", +\(a.files) −\(rm.files) ~\(m.files)" }
             if rec.status != "complete" { msg += " (\(rec.status))" }
+            if let n = rec.damagedCount { msg += "; \(n) damaged" }
             // A drive's used and free space come from its readings: read it too, so its summary matches what was just
             // listed (Mac folders have no reading of their own).
             if rec.status == "complete", t.device != "mac" {
