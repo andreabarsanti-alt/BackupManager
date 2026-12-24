@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in Hardware.invalidate(); self?.notifyPage() }
         }
+        Hardware.watch { [weak self] in DispatchQueue.main.async { self?.notifyPage() } }
 
         NSApp.activate(ignoringOtherApps: true)
         if let saved = UserDefaults.standard.string(forKey: Self.dataRootKey), open(dataRoot: URL(fileURLWithPath: saved)) {
@@ -469,6 +470,15 @@ func runCLI() -> Never {
     if let i = args.firstIndex(of: "--test-share"), i + 2 < args.count { SharedFolder.prepare(URL(fileURLWithPath: args[i + 1]), under: args[i + 2]); exit(0) }
     // --test-present <mount>: whether macOS still has the disk behind a mount point (asks the kernel only)
     if let m = opt("--test-present") { print(diskPresent(mount: m)); exit(0) }
+    if args.contains("--watch-connected") {   // prints the connected volumes at each change, without mount notifications
+        func show() {
+            let disks = Hardware.connected()
+            Hardware.shown(disks)
+            print(isoNow(), disks.flatMap { d in d.volumes.map { "\(d.device) \($0.mount)" } }); fflush(stdout)
+        }
+        show(); Hardware.watch(show)
+        while true { sleep(60) }
+    }
     if args.contains("--print-connected") { out(Hardware.connected()); exit(0) }
     if let m = opt("--print-disk") {
         guard let d = Hardware.disk(at: m) else { print("\(m): no disk found"); exit(1) }
@@ -512,7 +522,7 @@ func runCLI() -> Never {
 // Files in a data folder shared by several accounts must be writable by the group; git, started by the app, follows.
 umask(0o002)
 
-if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
+if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--watch-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
 
 // An unknown command-line option must not open the app by accident (Finder and `open` pass none of these).
 if let o = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--") && $0 != "--route" }) { print("Unknown option \(o)"); exit(2) }

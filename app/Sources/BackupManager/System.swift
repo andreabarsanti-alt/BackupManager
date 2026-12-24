@@ -73,16 +73,22 @@ func notRespondingTargets() -> [String] {
 /// Whether macOS still has the disk behind a mount point: it is in the mount table and its device exists.
 /// Asks the kernel only (MNT_NOWAIT), never the drive, so it cannot hang.
 func diskPresent(mount: String) -> Bool {
+    guard let table = mountTable() else { return true }
+    guard let m = table.first(where: { $0.mount == mount }) else { return false }
+    return !m.device.hasPrefix("/dev/") || access(m.device, F_OK) == 0
+}
+
+/// The kernel's mount table; nil when it cannot be read. Never asks the drives, so it cannot hang.
+func mountTable() -> [(mount: String, device: String, flags: UInt32)]? {
     let n = getfsstat(nil, 0, MNT_NOWAIT)
-    guard n > 0 else { return true }
+    guard n > 0 else { return nil }
     var table = Array(repeating: statfs(), count: Int(n) + 8)
     let got = getfsstat(&table, Int32(table.count * MemoryLayout<statfs>.stride), MNT_NOWAIT)
-    guard got > 0 else { return true }
+    guard got > 0 else { return nil }
     func text<T>(_ t: T) -> String { withUnsafeBytes(of: t) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } }
-    guard let m = table.prefix(Int(got)).first(where: { text($0.f_mntonname) == mount }) else { return false }
-    let device = text(m.f_mntfromname)
-    return !device.hasPrefix("/dev/") || access(device, F_OK) == 0
+    return table.prefix(Int(got)).map { (text($0.f_mntonname), text($0.f_mntfromname), $0.f_flags) }
 }
+
 func diskutilInfo(_ target: String) -> [String: Any]? {
     let r: (status: Int32, output: String, data: Data)
     do { r = try runCommand("/usr/sbin/diskutil", ["info", "-plist", target], timeout: 10, stderr: false) }

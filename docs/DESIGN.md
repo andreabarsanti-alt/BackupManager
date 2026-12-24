@@ -44,7 +44,9 @@ Backup Manager.app
 ```
 
 Swift package in `app/`, macOS 13+, no dependencies. smartmontools is used when installed. Calls to diskutil give up after
-10 s, so a drive that dropped off uncleanly cannot freeze the app (shown as "macOS is not answering about …").
+10 s, so a drive that dropped off uncleanly cannot freeze the app (shown as "macOS is not answering about …"). Every 5 s the app
+compares the kernel's mount table with the volumes it has recognized and asks macOS again when they differ, so a drive
+that was slow to answer, or whose mount notification was missed, still appears without reopening the app.
 
 ### Repositories
 

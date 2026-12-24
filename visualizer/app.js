@@ -200,9 +200,14 @@ function siblings(v) {
 }
 
 // ---------- loading and actions ----------
+let LOADS = 0;
 async function load() {
-  try { [D, GIT, CONTENT, FOLDERS] = await Promise.all([api("GET", "/api/drives"), api("GET", "/api/git").catch(() => null), api("GET", "/api/content").catch(() => []), api("GET", "/api/folders").catch(() => [])]); ERR = D.last_error || ""; VIEW = {}; }
-  catch (e) { ERR = e.message; }
+  const n = ++LOADS;   // loads can overlap: only the latest one counts, an older answer must not replace it
+  try {
+    const got = await Promise.all([api("GET", "/api/drives"), api("GET", "/api/git").catch(() => null), api("GET", "/api/content").catch(() => []), api("GET", "/api/folders").catch(() => [])]);
+    if (n !== LOADS) return;
+    [D, GIT, CONTENT, FOLDERS] = got; ERR = D.last_error || ""; VIEW = {};
+  } catch (e) { if (n !== LOADS) return; ERR = e.message; }
   clearTimeout(POLL);
   if (D?.jobs?.length) POLL = setTimeout(load, 2000);   // follow running checks
   else if (D?.not_responding?.length) POLL = setTimeout(load, 30000);   // clear the notice once it no longer holds

@@ -123,7 +123,9 @@ final class API {
 
     func drivesView() -> DrivesView {
         let disks = db.disks(), vols = db.volumes()
-        let connected = Hardware.connected().map { ConnectedView(snapshot: $0, diskId: db.match($0, disks: disks, volumes: vols)) }
+        let snaps = Hardware.connected()
+        Hardware.shown(snaps)
+        let connected = snaps.map { ConnectedView(snapshot: $0, diskId: db.match($0, disks: disks, volumes: vols)) }
         let views = disks.values.map { d in
             DiskView(disk: d,
                      volumes: vols.values.filter { $0.diskId == d.id }.sorted { $0.name < $1.name },
@@ -205,7 +207,11 @@ final class API {
             let problems = !ok && ["needs to be repaired", "corrupt", "invalid", "incorrect", "error"].contains { out.localizedCaseInsensitiveContains($0) }
             let status = ok ? "ok" : problems ? "problems" : "failed"
             let last = out.split(separator: "\n").last.map(String.init) ?? ""
-            self.finish(id, Check(type: "fsck", startedAt: started, finishedAt: isoNow(), status: status,
+            let finished = isoNow()
+            // diskutil unmounts the volume for the check and mounts it again at the end: the page must see it back
+            // when the job ends, or it would show the drive as not connected, without buttons.
+            Hardware.waitForVolume(v.uuid, timeout: 15)
+            self.finish(id, Check(type: "fsck", startedAt: started, finishedAt: finished, status: status,
                                   summary: ok ? "\(v.name): OK" : "\(v.name): \(last)", device: v.device,
                                   volumeUuid: v.uuid, volumeName: v.name, output: String(out.suffix(6000))))
         }

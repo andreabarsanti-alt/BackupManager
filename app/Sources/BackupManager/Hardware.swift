@@ -77,6 +77,7 @@ enum Hardware {
     static func connected(fresh: Bool = false) -> [DiskSnapshot] {
         cacheLock.lock()
         if !fresh, let c = cache, Date().timeIntervalSince(c.at) < 20 { cacheLock.unlock(); return c.disks }
+        let asked = generation
         cacheLock.unlock()
         let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
         let mounts = urls.map(\.path).filter { $0.hasPrefix("/Volumes/") }
@@ -85,14 +86,70 @@ enum Hardware {
             // macOS did not answer in time, but the volume is still mounted: use what we knew a moment ago.
             cacheLock.lock(); defer { cacheLock.unlock() }; return lastVolume[m]
         }
-        let disks = group(found).filter { !$0.isInternal }
-        cacheLock.lock(); cache = (Date(), disks); lastVolume = lastVolume.filter { mounts.contains($0.key) }; cacheLock.unlock()
+        let all = group(found), disks = all.filter { !$0.isInternal }
+        cacheLock.lock()
+        // A drive came or went while we were asking: this answer may already be out of date, so don't remember it.
+        if asked == generation {
+            cache = (Date(), disks)
+            recognized = Set(all.flatMap { $0.volumes.map(\.mount) })
+        }
+        lastVolume = lastVolume.filter { mounts.contains($0.key) }
+        cacheLock.unlock()
         return disks
     }
 
-    static func invalidate() { cacheLock.lock(); cache = nil; cacheLock.unlock() }
+    static func invalidate() { cacheLock.lock(); cache = nil; generation += 1; cacheLock.unlock() }
 
+    /// Wait (at most `timeout` seconds) until a volume that was unmounted for a check is mounted and answering again.
+    static func waitForVolume(_ uuid: String, timeout: Double) {
+        let end = Date().addingTimeInterval(timeout)
+        while true {
+            invalidate()
+            if connected(fresh: true).contains(where: { $0.volumes.contains { $0.uuid == uuid } }) || Date() >= end { return }
+            Thread.sleep(forTimeInterval: 1)
+        }
+    }
+
+    /// Safety net for drives the mount notifications miss, or that macOS did not describe in time when they were
+    /// plugged in. Every 5 s compares the kernel's mount table with the volumes recognized; if they differ, asks
+    /// again (less and less often, up to once a minute, while a drive does not answer). Calls `changed` when the
+    /// connected volumes are not those last given to the page (`shown`).
+    static func watch(_ changed: @escaping () -> Void) {
+        Thread.detachNewThread {
+            var before = Set<String>(), wait = 5.0, next = Date.distantPast
+            while true {
+                Thread.sleep(forTimeInterval: 5)
+                autoreleasepool {
+                    guard let table = mountTable() else { return }
+                    let mounts = Set(table.filter { $0.mount.hasPrefix("/Volumes/") && $0.flags & UInt32(MNT_LOCAL) != 0 && $0.flags & UInt32(MNT_DONTBROWSE) == 0 }.map(\.mount))
+                    if mounts != before { before = mounts; wait = 5; next = .distantPast }
+                    cacheLock.lock(); let same = mounts == recognized; cacheLock.unlock()
+                    if same { wait = 5; next = .distantPast }
+                    else if Date() >= next {
+                        invalidate()
+                        _ = connected(fresh: true)
+                        next = Date().addingTimeInterval(wait); wait = min(wait * 2, 60)
+                    }
+                    cacheLock.lock()
+                    let stale = shownVolumes != nil && cache != nil && shownVolumes != volumeIds(cache!.disks)
+                    cacheLock.unlock()
+                    if stale { changed() }
+                }
+            }
+        }
+    }
+
+    /// The page has been given these disks.
+    static func shown(_ disks: [DiskSnapshot]) { cacheLock.lock(); shownVolumes = volumeIds(disks); cacheLock.unlock() }
+
+    private static func volumeIds(_ disks: [DiskSnapshot]) -> Set<String> {
+        Set(disks.flatMap { d in d.volumes.map { "\(d.device) \($0.uuid) \($0.mount)" } })
+    }
+
+    private static var recognized = Set<String>()     // mount points described in the last answer, internal disks included
+    private static var shownVolumes: Set<String>?
     private static var cache: (at: Date, disks: [DiskSnapshot])?
+    private static var generation = 0   // goes up at each invalidate
     private static var lastVolume: [String: Found] = [:]
     private static var lastPhysical: [String: DiskSnapshot] = [:]
     private static let cacheLock = NSLock()
