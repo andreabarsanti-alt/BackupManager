@@ -40,6 +40,7 @@ extension Database {
         var all = backups()
         let vols = volumes()
         guard let v = vols[uuid] else { throw AppError("Unknown volume.") }
+        if role != "none", v.obsolete != nil { throw AppError("\(v.name) is marked obsolete: it cannot be part of a backup.") }
         // Leave the current role first. A primary taken out of its backup ends that backup (copies become free).
         all.removeValue(forKey: uuid)
         for (k, var b) in all where b.copies.contains(uuid) { b.copies.removeAll { $0 == uuid }; all[k] = b }

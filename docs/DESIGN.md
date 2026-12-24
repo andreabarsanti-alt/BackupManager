@@ -120,7 +120,7 @@ side) by enclosure serial and size.
 ### volumes.json: `{ "<volume UUID>": VolumeRecord }`
 
 `uuid`, `disk_id`, `name`, `filesystem` (e.g. "Journaled HFS+"), `filesystem_type` (e.g. hfs), `case_sensitive`,
-`journaled`, `encrypted`, `size_bytes`, `first_seen`, `last_read`. APFS volumes are traced through their container to the
+`journaled`, `encrypted`, `size_bytes`, `first_seen`, `last_read`, `obsolete` (see below). APFS volumes are traced through their container to the
 physical disk.
 
 ### readings/
@@ -219,6 +219,14 @@ Started per volume; covers the files of the volume's last scan, read with the ca
   stopped"), and a read error before the disconnect marks the drive Watch.
 - Backups: identical files whose fingerprints match on both volumes are *verified*; different fingerprints are flagged.
 
+### Obsolete volumes
+
+After a reformat the drive has a new volume, and the old one stays on record. **Mark obsolete** (drive page, Volumes; offered
+for a volume missing from the last reading) says it no longer exists: `obsolete` = when. Its checks and scans stay as history, but its
+files no longer count as copies (Copies, Super drive, Mac folders, Search), and damage found on it means Watch instead of At risk. A copy
+leaves its backup, and the drive's only other volume outside a backup takes its place; a primary must change role first. Undo clears
+the mark, and so does a new reading that finds the volume.
+
 ### Verdict
 
 Shown on Drives and Health. Rules in `visualizer/app.js` (`RULES`, `verdict`).
@@ -228,7 +236,7 @@ Shown on Drives and Health. Rules in `visualizer/app.js` (`RULES`, `verdict`).
 - *Watch:* retries, log errors, link below capability, size/serial/enclosure/volume changes (another disk in the enclosure, not
   damage), CRC errors, temperature ≥ 50 °C, ≥ 40,000 power-on hours, reads 2× slower than the drive's own median, speed > 20 %
   below the first test or random access > 50 % slower, more than 10 slow spots, a drive that stopped responding after a read error,
-  errors in ≥ 2 earlier readings, HDD ≥ 5 years old, not read for over a year, symptoms noted in the last year.
+  errors in ≥ 2 earlier readings, filesystem damage in the past (for good: also after a repair, or on a volume now obsolete), HDD ≥ 5 years old, not read for over a year, symptoms noted in the last year.
 - *Shown, no effect on the verdict:* hubs, a known volume not mounted, never/long-ago checks, age ≥ 3 years, unknown purchase
   date, drives of the same model (or enclosure) unless bought more than 90 days apart (copies on them may fail together).
 

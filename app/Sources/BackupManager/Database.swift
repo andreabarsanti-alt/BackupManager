@@ -51,6 +51,7 @@ struct VolumeRecord: Codable {
     var sizeBytes: Int64
     var firstSeen: String
     var lastRead: String
+    var obsolete: String?            // when the user marked it as gone (reformatted or replaced); a new reading of it clears this
 }
 
 struct Reading: Codable {
@@ -96,6 +97,31 @@ final class Database {
         return (try? JSON.decoder.decode([String: DiskRecord].self, from: fixed)) ?? [:]
     }
     func volumes() -> [String: VolumeRecord] { load(volumesFile) ?? [:] }
+    /// The volumes that still exist: their files count as copies. Obsolete ones are kept only as history.
+    func activeVolumes() -> [String: VolumeRecord] { volumes().filter { $0.value.obsolete == nil } }
+
+    /// Mark a volume that no longer exists (reformatted or replaced), or undo it. A copy leaves its backup; the one other
+    /// volume of the drive that is in no backup, if there is exactly one, takes its place.
+    func setObsolete(_ uuid: String, _ on: Bool) throws {
+        lock.lock(); defer { lock.unlock() }
+        var vols = volumes()
+        guard let v = vols[uuid] else { throw AppError("Unknown volume.") }
+        if on {
+            if readings(v.diskId).last?.volumes.contains(where: { $0.uuid == uuid }) == true {
+                throw AppError("\(v.name) was on the drive at its last reading: it is not obsolete. If you just reformatted the drive, press Read first.")
+            }
+            let all = backups()
+            if all[uuid] != nil { throw AppError("\(v.name) is the primary of a backup: change its backup role first.") }
+            if let b = all.values.first(where: { $0.copies.contains(uuid) }) {
+                let used = Set(all.values.flatMap { [$0.primary] + $0.copies })
+                let next = vols.values.filter { $0.diskId == v.diskId && $0.uuid != uuid && $0.obsolete == nil && !used.contains($0.uuid) }
+                try setRole(uuid, role: "none", backup: nil)
+                if next.count == 1 { try setRole(next[0].uuid, role: "copy", backup: b.id) }
+            }
+        }
+        vols[uuid]?.obsolete = on ? isoNow() : nil
+        try save(vols, volumesFile)
+    }
 
     func readings(_ id: String) -> [Reading] { lines(readingsFile(id)) }
     func checks(_ id: String) -> [Check] { lines(checksFile(id)) }
@@ -136,7 +162,7 @@ final class Database {
         let id = known ?? newId(s, taken: disks)
         let label = s.volumes.map(\.name).joined(separator: " · ")
         var d = disks[id] ?? DiskRecord(id: id, label: label.isEmpty ? id : label, sizeBytes: s.sizeBytes, firstSeen: now, lastRead: now)
-        let changes = known == nil ? [] : self.changes(d, s, vols.values.filter { $0.diskId == id })
+        let changes = known == nil ? [] : self.changes(d, s, vols.values.filter { $0.diskId == id && $0.obsolete == nil })
         if s.identitySource != nil {
             d.model = s.model; d.vendor = s.vendor; d.firmware = s.firmware; d.serial = s.serial
             d.identitySource = s.identitySource

@@ -16,6 +16,7 @@ import AppKit
 ///   GET    /api/volumes/<uuid>/folder/<path…>   one folder: totals, subfolders, files directly inside
 ///   GET    /api/volumes/<uuid>/largest     the 100 largest files     GET /api/volumes/<uuid>/scans  scan history
 ///   POST   /api/volumes/<uuid>/role        {role: none | primary | copy, backup}
+///   POST   /api/volumes/<uuid>/obsolete    {obsolete: true | false}  the volume no longer exists (reformatted or replaced)
 ///   POST   /api/volumes/<uuid>/checksum    {action: start | resume | pause}  SHA-256 of every file of the last scan
 ///   POST   /api/volumes/<uuid>/scan        list every file (read-only)    POST /api/volumes/<uuid>/stop
 ///   GET    /api/search/<words>             files whose path contains all words, across volumes
@@ -431,7 +432,7 @@ final class API {
         return db.volumes().values.map { v in
             let scans = db.scans(v.uuid), complete = scans.last { $0.status == "complete" }
             // Older scans did not record the space used: the drive's last reading has it (not for one of several volumes, which can share space).
-            let reading = db.volumes().values.filter { $0.diskId == v.diskId }.count > 1 ? nil
+            let reading = db.activeVolumes().values.filter { $0.diskId == v.diskId }.count > 1 ? nil
                 : db.readings(v.diskId).last { $0.volumes.contains { $0.uuid == v.uuid } }?.volumes.first { $0.uuid == v.uuid }?.usedBytes
             return VolumeContentView(volume: v, diskLabel: disks[v.diskId]?.label ?? v.diskId, mount: mounted[v.uuid],
                                      lastScan: scans.last, scanCount: scans.count,
@@ -490,7 +491,7 @@ final class API {
         let words = q.lowercased().split(separator: " ").map(String.init).filter { !$0.isEmpty }
         guard !words.isEmpty else { return ([], 0) }
         var out: [FileRow] = [], total = 0
-        for v in db.volumes().values {
+        for v in db.activeVolumes().values {
             guard let t = try? tree(v.uuid) else { continue }
             for f in t.files {
                 let p = f.path.lowercased()
@@ -586,7 +587,8 @@ final class API {
         let vols = db.volumes()
         guard let v = vols[uuid] else { return uuid }
         let disk = db.disks()[v.diskId]?.label ?? v.diskId
-        return vols.values.filter { $0.diskId == v.diskId }.count > 1 ? "\(disk)/\(v.name)" : disk
+        if v.obsolete != nil { return "\(disk)/\(v.name) (obsolete)" }
+        return vols.values.filter { $0.diskId == v.diskId && $0.obsolete == nil }.count > 1 ? "\(disk)/\(v.name)" : disk
     }
 
     private var comparisons: [String: Comparison] = [:]
@@ -610,7 +612,7 @@ final class API {
     struct BackupsView: Encodable { var backups: [BackupView]; var suggestions: [BackupSuggestion]; var volumes: [VolumeRef] }
 
     func backupsView() -> BackupsView {
-        let all = db.backups(), vols = db.volumes()
+        let all = db.backups(), vols = db.activeVolumes()
         var inBackup: [String: String] = [:]
         for b in all.values { inBackup[b.primary] = b.id; for c in b.copies { inBackup[c] = b.id } }
         func ref(_ u: String) -> VolumeRef {
@@ -659,7 +661,7 @@ final class API {
     private var takenCache: (key: String, dates: TakenDates)?
 
     private func superVolumes() -> [String] {
-        (Array(db.volumes().keys) + Array(db.folders().keys)).filter { db.fileListStamp($0) != nil }.sorted()
+        (Array(db.activeVolumes().keys) + Array(db.folders().keys)).filter { db.fileListStamp($0) != nil }.sorted()
     }
     /// Every scanned volume's files. A Mac folder joins under its own name (its top-level files then have the folder as
     /// parent, as on a drive).
@@ -898,7 +900,7 @@ final class API {
     private var indexCache: (key: String, index: DriveIndex)?
     /// Copy keys of every scanned drive volume → the drives holding them.
     func drivesIndex() -> DriveIndex {
-        let vols = db.volumes().values.filter { db.fileListStamp($0.uuid) != nil }.sorted { $0.uuid < $1.uuid }
+        let vols = db.activeVolumes().values.filter { db.fileListStamp($0.uuid) != nil }.sorted { $0.uuid < $1.uuid }
         let folders = db.folders().keys.filter { db.fileListStamp($0) != nil }.sorted()
         let key = (vols.map(\.uuid) + folders).map { "\($0):\(db.fileListStamp($0)!.timeIntervalSince1970)" }.joined(separator: "|")
         treeLock.lock(); let cached = indexCache; treeLock.unlock()
@@ -1031,6 +1033,13 @@ final class API {
             try db.setRole(r[1], role: role, backup: backup)
             let what = role == "primary" ? "primary" : role == "copy" ? "copy of \(db.backups()[backup ?? ""]?.name ?? "?")" : "not in a backup"
             git.commitData("\(volumeLabel(r[1])): \(what)")
+            return ok
+        case ("POST", 3, "volumes", "obsolete"):
+            let on = body["obsolete"] as? Bool ?? true
+            jobsLock.lock(); let busy = jobs.values.contains { $0.volumeUuid == r[1] }; jobsLock.unlock()
+            if on && busy { throw AppError("A check or scan of this volume is running.") }
+            try db.setObsolete(r[1], on)
+            git.commitData("\(volumeLabel(r[1])): \(on ? "marked obsolete" : "no longer marked obsolete")")
             return ok
         case ("POST", 3, "volumes", "checksum"):
             try checksum(r[1], action: body["action"] as? String ?? "start"); return ok

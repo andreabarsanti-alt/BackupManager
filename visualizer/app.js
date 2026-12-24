@@ -69,6 +69,9 @@ const speedAvg = c => c.speed ? c.speed.zones.reduce((a, z) => a + z.mbps, 0) / 
 const dur = s => { if (s == null || !isFinite(s)) return "–"; s = Math.max(0, Math.round(s)); if (s < 60) return s + " s"; const m = Math.round(s / 60); if (m < 60) return m + " min"; const h = Math.floor(m / 60); return h + " h" + (m % 60 ? " " + (m % 60) + " min" : ""); };
 const pill = (cls, text) => `<span class="pill ${cls}">${esc(text)}</span>`;
 
+/// The drive's volumes that still exist. Obsolete ones (marked by the user after a reformat) are only history.
+const live = v => v.volumes.filter(x => !x.obsolete);
+
 // ---------- verdict ----------
 // All rules in one place. Levels: bad (At risk), warn (Watch), info (shown, does not change the verdict).
 const RULES = {
@@ -115,14 +118,14 @@ function verdict(v) {
   }
 
   // Found by the last complete scan: names whose file cannot be read
-  for (const vol of v.volumes) {
+  for (const vol of live(v)) {
     const n = CONTENT.find(c => c.volume.uuid === vol.uuid)?.damaged_count;
     if (n) add("bad", `${vol.name}: ${num(n)} file${n > 1 ? "s" : ""} in the folders cannot be read: the filesystem is damaged. Do not write to it; run a filesystem check`, "B");
   }
 
   // B. checks you started
   const latest = t => last(checks.filter(c => c.type === t));
-  for (const vol of v.volumes) {
+  for (const vol of live(v)) {
     const f = last(checks.filter(c => c.type === "fsck" && c.volume_uuid === vol.uuid));
     if (f?.status === "problems") add("bad", `Filesystem check found problems on ${vol.name}`, "B");
     else if (!f) add("info", `${vol.name}: filesystem never checked`, "B");
@@ -133,7 +136,7 @@ function verdict(v) {
   if (sf?.status === "failed") add("bad", `Surface read stopped: ${sf.surface?.message || sf.summary}`, "B");
   if (/read error/.test(sf?.surface?.message || "")) add("warn", `The drive stopped responding after a read error during the surface read (${day(sf.finished_at)})`, "B");
   if (sf?.surface?.slow?.length > 10) add("warn", `Surface read found ${sf.surface.slow.length} slow spots`, "B");
-  for (const vol of v.volumes) {
+  for (const vol of live(v)) {
     const ck = last(checks.filter(c => c.type === "checksum" && c.volume_uuid === vol.uuid && c.checksum));
     if (ck?.checksum?.mismatch_count) add("bad", `${vol.name}: ${num(ck.checksum.mismatch_count)} files changed content without a new date (checksums)`, "B");
     if (ck?.checksum?.unreadable_count) add("bad", `${vol.name}: ${num(ck.checksum.unreadable_count)} files unreadable (checksums)`, "B");
@@ -153,6 +156,17 @@ function verdict(v) {
   }
 
   // D. history
+  // Damage found in the past keeps the drive at Watch for good, even after a repair or a reformat.
+  for (const vol of v.volumes) {
+    const all = checks.filter(c => c.type === "fsck" && c.volume_uuid === vol.uuid), bad = last(all.filter(c => c.status === "problems"));
+    const since = vol.obsolete ? "; that volume is now obsolete" : "";
+    if (bad && (vol.obsolete || last(all) !== bad)) add("warn", `Past filesystem damage on ${vol.name} (${day(bad.finished_at)})${since}: keep watching this drive`, "D");
+    if (!vol.obsolete) continue;
+    const n = CONTENT.find(c => c.volume.uuid === vol.uuid)?.damaged_count;
+    if (n) add("warn", `Past damage on ${vol.name}: ${num(n)} file${n > 1 ? "s" : ""} could not be read${since}`, "D");
+    const ck = last(checks.filter(c => c.type === "checksum" && c.volume_uuid === vol.uuid && (c.checksum?.mismatch_count || c.checksum?.unreadable_count)));
+    if (ck) add("warn", `Past damage on ${vol.name}: files changed silently or unreadable (checksums, ${day(ck.finished_at)})${since}`, "D");
+  }
   const lat = v.readings.filter(x => x.io?.read_ops > 1000).map(x => msPerOp(x.io)).filter(x => x != null);
   if (lat.length >= 4 && msPerOp(io) != null && io.read_ops > 1000) {
     const m = median(lat.slice(0, -1));
@@ -240,6 +254,10 @@ const ACTIONS = {
     act(b.op === "pause" ? "Pausing" : "Surface read: enter your password in the macOS dialog", () => api("POST", `/api/disks/${encodeURIComponent(b.id)}/surface`, { action: b.op }));
   },
   forget: b => { if (confirm(`Forget ${b.label}?\n\nIts record, readings and checks are removed from the data (they stay in git history).`)) act("Forgetting", () => api("DELETE", `/api/disks/${encodeURIComponent(b.id)}`).then(() => location.hash = "#/")); },
+  obsolete: b => {
+    if (b.on && !confirm(`Mark the volume ${b.label} obsolete?\n\nUse this when it no longer exists because the drive was reformatted. Its files stop counting as copies and it leaves its backup (the drive's new volume takes its place). Its checks and scans stay as history, and past damage keeps the drive at Watch. You can undo this; the backup role is then set by hand.`)) return;
+    act("Saving", () => api("POST", `/api/volumes/${b.uuid}/obsolete`, { obsolete: !!b.on }));
+  },
   scan: b => act("Starting scan", () => api("POST", `/api/volumes/${b.uuid}/scan`)),
   scanStop: b => act("Stopping", () => api("POST", `/api/volumes/${b.uuid}/stop`)),
   go: b => { location.hash = b.href; },
@@ -449,14 +467,14 @@ function overview() {
       <td><b>${esc(d.label)}</b>${v.connected_as ? ` ${pill("ok", "connected")}` : ""}<div class="sub">${esc(d.location || "")}</div></td>
       <td>${esc(d.model || encName(d.enclosure) || "–")}<div class="sub mono">${esc(serialText(d))}</div></td>
       <td class="r num">${bytes(d.size_bytes)}</td><td>${mediaCell(v)}</td>
-      <td>${v.volumes.length === 1 ? formatCell(v.volumes[0].filesystem, media(v).kind) : ""}</td>
-      <td class="sub">${v.volumes.length > 1 ? `${v.volumes.length} volumes` : ""}</td>
-      <td class="num" style="min-width:140px">${spaceCell(r, d.size_bytes)}${v.volumes.length === 1 ? spaceNoteLines(v.volumes[0].uuid) : ""}</td>
+      <td>${live(v).length === 1 ? formatCell(live(v)[0].filesystem, media(v).kind) : ""}</td>
+      <td class="sub">${live(v).length > 1 ? `${live(v).length} volumes` : ""}</td>
+      <td class="num" style="min-width:140px">${spaceCell(r, d.size_bytes)}${live(v).length === 1 ? spaceNoteLines(live(v)[0].uuid) : ""}</td>
       <td><a href="#/health/${encodeURIComponent(d.id)}">${verdictPill(vd)}</a>${top ? `<div class="sub">${esc(top.text)}${vd.reasons.filter(x => x.level !== "info").length > 1 ? " …" : ""}</div>` : ""}</td>
-      <td>${v.volumes.length === 1 ? rolePill(v.volumes[0].uuid) : ""}</td>
+      <td>${live(v).length === 1 ? rolePill(live(v)[0].uuid) : ""}</td>
       <td class="r num">${speedCell(v)}</td>
       <td class="sub">${esc(r?.connection?.summary || r?.bus_protocol || "–")}</td>
-      <td class="sub">${day(d.last_read)}</td></tr>${v.volumes.length > 1 ? v.volumes.map(x => {
+      <td class="sub">${day(d.last_read)}</td></tr>${live(v).length > 1 ? live(v).map(x => {
         const rv = r?.volumes.find(y => y.uuid === x.uuid);
         return `<tr class="link" data-href="#/disk/${encodeURIComponent(d.id)}"><td style="padding-left:20px">${esc(x.name)}</td><td></td>
           <td class="r num sub">${bytes(x.size_bytes)}</td><td></td><td>${formatCell(x.filesystem, media(v).kind)}</td><td></td>
@@ -551,11 +569,13 @@ function detail(v) {
   const e = d.enclosure;
   const vols = v.volumes.map(x => {
     const rv = r?.volumes.find(y => y.uuid === x.uuid);
-    return `<tr><td><b>${esc(x.name)}</b><div class="sub mono">${esc(x.uuid)}</div></td>
+    const gone = r && !rv && !x.obsolete;
+    return `<tr><td><b>${esc(x.name)}</b>${x.obsolete ? ` ${pill("", "obsolete")}` : ""}<div class="sub mono">${esc(x.uuid)}</div>
+        ${gone ? btn("Mark obsolete", { act: "obsolete", uuid: x.uuid, label: x.name, on: "1" }) : x.obsolete ? `<div class="sub">since ${day(x.obsolete)}</div>${btn("Undo", { act: "obsolete", uuid: x.uuid })}` : ""}</td>
       <td>${esc(fsShort(x.filesystem))}${x.case_sensitive ? " · case-sensitive" : ""}${x.encrypted ? " · encrypted" : ""}${(a => a.level ? `<div class="${a.level === "warn" ? "warnt" : "sub"}" style="font-size:12px">${esc(a.text)}</div>` : "")(formatAdvice(x.filesystem, media(v).kind))}</td>
       <td class="r num">${bytes(x.size_bytes)}</td>
-      <td class="num" style="min-width:140px">${rv ? `${ubar(rv.used_bytes, rv.total_bytes)}<span class="sub">${bytes(rv.used_bytes)} used · ${bytes(rv.free_bytes)} free</span>` : "<span class='sub'>not in last read</span>"}${spaceNoteLines(x.uuid)}</td>
-      <td>${roleSelect(x.uuid)}</td>
+      <td class="num" style="min-width:140px">${rv ? `${ubar(rv.used_bytes, rv.total_bytes)}<span class="sub">${bytes(rv.used_bytes)} used · ${bytes(rv.free_bytes)} free</span>` : "<span class='sub'>not in last read</span>"}${x.obsolete ? "" : spaceNoteLines(x.uuid)}</td>
+      <td>${x.obsolete ? `<span class="sub">–</span>` : roleSelect(x.uuid)}</td>
       <td class="sub">${day(x.first_seen)}</td></tr>`;
   }).join("");
   const hidden = d.identity_source ? "" : "not reported: the USB enclosure answers instead of the disk";
@@ -613,7 +633,7 @@ function healthOverview() {
     <div class="tw">${D.disks.length ? `<table><tr><th>Drive</th><th>Verdict</th><th>Filesystem check</th><th>Speed test</th><th>Surface read</th><th>Checksums</th><th>Last read / running</th></tr>${rows}</table>`
       : `<div class="empty">No drives recorded yet.</div>`}</div>
     <p class="sub">Healthy / Watch / At risk combine everything below; open a drive for details and to start checks.
-    Rules: errors, failing SMART, unreadable areas, filesystem problems or files changed silently (checksums) → At risk; retries, log errors, slow link, slowing down, age, symptoms, long unpowered → Watch.</p>`;
+    Rules: errors, failing SMART, unreadable areas, filesystem problems or files changed silently (checksums) → At risk; retries, log errors, slow link, slowing down, age, symptoms, long unpowered, filesystem damage in the past (even after a reformat) → Watch.</p>`;
 }
 /// Progress of a running check: fraction done (null = unknown), time left, how it was estimated.
 function jobProgress(job, v) {
@@ -727,7 +747,7 @@ function healthDetail(v) {
     <div class="lbl" style="margin-top:12px">Findings</div>${reasons("A")}</div>`;
 
   // B
-  const vols = v.volumes.map(x => {
+  const vols = live(v).map(x => {
     const f = last(v.checks.filter(c => c.type === "fsck" && c.volume_uuid === x.uuid));
     return `<tr><td>${esc(x.name)}</td><td>${f ? `${pill(f.status === "ok" ? "ok" : f.status === "problems" ? "bad" : "warn", f.status)} <span class="sub">${day(f.finished_at)}</span>` : "<span class='sub'>never</span>"}</td>
       <td class="r">${conn ? btn("Check", { act: "fsck", id, volume: x.uuid }) : ""}</td></tr>`;
@@ -754,7 +774,7 @@ function healthDetail(v) {
     ${(() => { const c = last(v.checks.filter(k => k.type === "surface")); return c?.output ? `<details><summary>Why the last run stopped: ${esc(c.surface?.message || "")}</summary><pre>${esc(c.output)}</pre></details>` : ""; })()}
     ${histLink(v, "surface")}
     <h3 style="font-size:14px;margin:14px 0 4px">Checksums <span class="sub">SHA-256 of every file of the last scan; about once a year; hours</span></h3>
-    <table>${v.volumes.map(x => { const c = last(v.checks.filter(k => k.type === "checksum" && k.volume_uuid === x.uuid));
+    <table>${live(v).map(x => { const c = last(v.checks.filter(k => k.type === "checksum" && k.volume_uuid === x.uuid));
       const pend = (v.checksum_pending || []).find(p => p.volume === x.uuid), run = job?.type === "checksum" && job.volume_uuid === x.uuid;
       const scanned = CONTENT.find(k => k.volume.uuid === x.uuid)?.last_scan;
       return `<tr><td>${esc(x.name)}</td><td>${c ? `${statusPill(c)} <span class="sub">${day(c.finished_at)} · ${esc(c.summary.replace(/^[^:]*: /, ""))}</span>` : `<span class="sub">${v.checksums_known?.[x.uuid] ? "baseline recorded" : "never"}</span>`}</td>
@@ -832,7 +852,7 @@ function contentPage(h) {
 const searchBox = (q = "") => `<form data-form="search" class="btns" style="margin:12px 0"><input type="search" name="q" value="${esc(q)}" placeholder="Search file and folder names on all volumes"><button>Search</button></form>`;
 const changeText = s => s?.added ? `+${num(s.added.files)} · −${num(s.removed.files)} · ~${num(s.modified.files)}` : "first scan";
 /// "drive" for a single-volume drive, "drive/volume" otherwise.
-const volName = c => CONTENT.filter(x => x.volume.disk_id === c.volume.disk_id).length > 1 ? `${c.disk_label}/${c.volume.name}` : c.disk_label;
+const volName = c => c.volume.obsolete || CONTENT.filter(x => x.volume.disk_id === c.volume.disk_id && !x.volume.obsolete).length > 1 ? `${c.disk_label}/${c.volume.name}` : c.disk_label;
 const scanJob = uuid => D.jobs.find(j => j.type === "scan" && j.volume_uuid === uuid);
 
 function contentList() {
@@ -854,8 +874,9 @@ function contentList() {
     members.forEach(([u]) => placed.add(u));
     return head(`<a href="#/backups">${esc(b.name)}</a>`, "backup") + members.map(([u, r]) => row(byUuid[u], r)).join("");
   }).join("");
-  const rest = CONTENT.filter(c => !placed.has(c.volume.uuid));
+  const rest = CONTENT.filter(c => !placed.has(c.volume.uuid) && !c.volume.obsolete), old = CONTENT.filter(c => c.volume.obsolete);
   if (rest.length) rows += (placed.size ? head("Not in a backup") : "") + rest.map(c => row(c, "")).join("");
+  if (old.length) rows += head("Obsolete", "no longer exist; kept as history, not counted as copies") + old.map(c => row(c, "")).join("");
   return `${searchBox()}
     <div class="tw">${CONTENT.length ? `<table><tr><th>Drive / volume</th><th class="r">Files</th><th class="r">Size</th><th>Types</th><th>Last scan</th><th></th></tr>${rows}</table>`
       : `<div class="empty">No volumes recorded yet: read a drive first.</div>`}</div>${legend()}
