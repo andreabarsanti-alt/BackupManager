@@ -189,10 +189,10 @@ function verdict(v) {
 }
 /// Space used but not in the file list (Space.swift): what to say about it. Shown under the space, not part of the health verdict.
 const placeName = p => p.kind === "trash" ? `Trash of account ${p.name.split("/").pop()}` : p.kind === "library" ? `previews and caches in ${p.name.split("/").pop()}` : p.name;
-function spaceNotes(s) {
+function spaceNotes(s, uuid) {
   if (!s || !s.large) return [];
   const share = `${pct(s.gap, s.used)} % of the space used`;
-  if (!s.places) return [{ level: "warn", text: `${bytes(s.gap)} used but not in the file list (${share}): rescan to see where` }];
+  if (!s.places) return [{ level: "warn", text: `${bytes(s.gap)} used but not in the file list (${share}): ${scanJob(uuid)?.measuring != null ? "being measured now" : "rescan to see where"}` }];
   const out = [], sum = k => s.places.filter(p => p.kind === k).reduce((a, p) => a + p.bytes, 0), big = 1e10;
   if (sum("trash") >= big) out.push({ level: "warn", text: `${bytes(sum("trash"))} in the Trash (${s.places.filter(p => p.kind === "trash" && p.bytes >= 1e9).map(p => `account ${p.name.split("/").pop()}: ${bytes(p.bytes)}`).join(", ")})` });
   if (sum("system") >= big) out.push({ level: "warn", text: `${bytes(sum("system"))} in hidden system folders` });
@@ -200,7 +200,7 @@ function spaceNotes(s) {
   if (!out.length) out.push({ level: "info", text: `${bytes(s.gap)} used but not listed, mostly previews and caches in libraries` });
   return out;
 }
-const spaceNoteLines = uuid => spaceNotes(CONTENT.find(c => c.volume.uuid === uuid)?.space)
+const spaceNoteLines = uuid => spaceNotes(CONTENT.find(c => c.volume.uuid === uuid)?.space, uuid)
   .map(x => `<div class="${x.level === "warn" ? "warnt" : "sub"}" style="font-size:12px">${esc(x.text)}</div>`).join("");
 const VERDICT = { bad: ["bad", "At risk"], warn: ["warn", "Watch"], ok: ["ok", "Healthy"], unknown: ["", "Not read"] };
 const verdictPill = vd => pill(...VERDICT[vd.level]);
@@ -652,6 +652,7 @@ function jobProgress(job, v) {
     return { frac: f, left: f > 0.05 ? elapsed * (1 - f) / f : Math.max(5, 30 - elapsed), elapsed, how: f > 0.05 ? "" : "usually about 30 s" };
   }
   if (job.type === "scan") {
+    if (job.measuring != null) return { frac: null, left: null, elapsed, how: `the scan is saved; measuring what it does not list (libraries, system folders): ${num(job.measuring)} items so far` };
     const prev = (CONTENT.find(c => c.volume.uuid === job.volume_uuid) || FOLDERS.find(f => f.folder.id === job.volume_uuid))?.last_scan;
     const n = job.scan_files || 0, total = prev && prev.status === "complete" ? prev.files : null;
     if (total) { const f = Math.min(0.99, n / total); return { frac: f, left: f > 0.02 ? elapsed * (1 - f) / f : null, elapsed, how: `${num(n)} of about ${num(total)} files`, about: true }; }
@@ -863,7 +864,7 @@ function contentList() {
       <td class="r num">${s ? num(s.files) : "–"}</td><td class="r num">${s ? bytes(s.bytes) : "–"}</td>
       <td>${s ? kbar(Object.fromEntries(Object.entries(s.by_kind).map(([k, t]) => [k, t.bytes]))) : ""}</td>
       <td class="sub">${s ? `${day(s.scanned_at)}${s.status !== "complete" ? " · " + esc(s.status) : ""}<br>${changeText(s)}` : "never scanned"}</td>
-      <td class="r" style="min-width:200px">${job ? jobBlock(job, null, true) + `<div class="btns" style="justify-content:flex-end">${btn("Stop", { act: "scanStop", uuid })}</div>`
+      <td class="r" style="min-width:200px">${job ? jobBlock(job, null, true) + `<div class="btns" style="justify-content:flex-end">${btn(job.measuring != null ? "Skip measuring" : "Stop", { act: "scanStop", uuid })}</div>`
         : c.mount ? btn(s ? "Rescan" : "Scan", { act: "scan", uuid }, s ? "" : "primary") : ""}</td></tr>`;
   };
   // Grouped by backup: primary first, then its copies; volumes in no backup last.
@@ -905,7 +906,7 @@ function volumePage(c, path) {
         ${c.space?.large ? `<details open><summary>Where the space not listed is</summary>${c.space.places ? `<table>${c.space.places.filter(p => p.bytes >= 1e8 || p.unreadable).map(p =>
           `<tr><td>${esc(placeName(p))}${p.unreadable ? ` <span class="sub">${num(p.unreadable)} folder${p.unreadable === 1 ? "" : "s"} could not be opened</span>` : ""}</td><td class="r num">${bytes(p.bytes)}</td></tr>`).join("")}
           <tr><td>Not accounted for</td><td class="r num">${bytes(c.space.unexplained)}</td></tr></table>
-          <p class="sub">Finder shows and empties only your own account's Trash. Look at what is in the others before emptying them.</p>` : `<p class="sub">Rescan to measure it.</p>`}</details>` : ""}
+          <p class="sub">Finder shows and empties only your own account's Trash. Look at what is in the others before emptying them.</p>` : `<p class="sub">${job?.measuring != null ? "Being measured now." : "Rescan to measure it."}</p>`}</details>` : ""}
         ${c.damaged_count ? `<details open><summary>Damaged files</summary><p class="sub">Their names are in the folders, but the filesystem has lost the files: they were not deleted, though they count as removed. Recover them from another copy.</p><pre>${esc(c.damaged.join("\n"))}${c.damaged_count > c.damaged.length ? "\n…" : ""}</pre></details>` : ""}
         ${s.errors.length ? `<details><summary>Unreadable folders</summary><pre>${esc(s.errors.join("\n"))}</pre></details>` : ""}</div>
       <div class="card"><div class="lbl">Changed since the previous scan</div>${s.added ? ["added", "removed", "modified"].map(k =>
@@ -922,7 +923,7 @@ function volumePage(c, path) {
   };
   return `<p class="sub"><a href="#/content">← Volume content</a></p>
     <div class="hd"><h2 style="margin:6px 0">${esc(volName(c))}</h2>
-      <div class="btns">${job ? btn("Stop scan", { act: "scanStop", uuid }) : c.mount ? btn("Rescan", { act: "scan", uuid }) : `<span class="sub">connect to rescan</span>`}</div></div>
+      <div class="btns">${job ? btn(job.measuring != null ? "Skip measuring" : "Stop scan", { act: "scanStop", uuid }) : c.mount ? btn("Rescan", { act: "scan", uuid }) : `<span class="sub">connect to rescan</span>`}</div></div>
     ${job ? `<div class="job">${jobBlock(job, null, true)}</div>` : ""}
     ${!s ? `<div class="card empty">Not scanned yet.</div>` : `${top}<h2>Folders</h2><div class="crumbs">${crumbs}</div>${loadingOr(v, folder)}
       ${!path ? `<details style="margin-top:14px"><summary>Largest files</summary>${loadingOr(fetchView("largest:" + uuid, `/api/volumes/${uuid}/largest`), l =>
@@ -952,15 +953,26 @@ function searchPage(q) {
 
 
 // ---------- backups ----------
+/// What is wrong with the libraries of a copy, apart from their originals ("" = nothing).
+function libraryNotes(c) {
+  const L = c.libraries || [], of = s => L.filter(l => l.state === s), n = (l, w) => `${num(l.length)} librar${l.length === 1 ? "y" : "ies"} ${w}`;
+  const inc = of("incomplete"), dif = of("differs"), un = of("unreadable");
+  const short = inc.reduce((a, l) => a + Math.max(0, l.primary.bytes - (l.copy?.bytes || 0)), 0);
+  return { bad: inc.length ? n(inc, `incomplete on the copy (${num(inc.reduce((a, l) => a + l.primary.files - (l.copy?.files || 0), 0))} files, about ${bytes(short)} missing)`) : "",
+    warn: [dif.length ? n(dif, "with different contents besides the originals") : "", un.length ? n(un, "could not be read completely") : "",
+      c.libraries_unchecked ? `libraries checked only for their originals: rescan the ${c.libraries_unchecked.join(" and the ")}` : ""].filter(Boolean).join(", ") };
+}
 function copyVerdict(c) {
   if (!c) return { cls: "", text: "not compared: scan both volumes" };
   if (c.content_differs?.files) return { cls: "bad", text: `${num(c.content_differs.files)} files have the same name, size and date but different content (checksums)` };
-  if (c.only_primary.files) return { cls: "bad", text: `Incomplete: ${num(c.only_primary.files)} files (${bytes(c.only_primary.bytes)}) missing on the copy` };
+  const lib = libraryNotes(c);
+  if (c.only_primary.files || lib.bad) return { cls: "bad", text: "Incomplete: " + [c.only_primary.files ? `${num(c.only_primary.files)} files (${bytes(c.only_primary.bytes)}) missing on the copy` : "", lib.bad].filter(Boolean).join(", ") };
   // Every yellow reason is named, so that a large one does not hide a small one.
   const extra = c.only_copy.files ? `${num(c.only_copy.files)} only on the copy` : "", moved = c.moved.files ? `${num(c.moved.files)} in other folders` : "";
-  if (c.different.files) return { cls: "warn", text: [`${num(c.different.files)} files differ (size or date)`, moved, extra].filter(Boolean).join(", ") };
+  if (c.different.files) return { cls: "warn", text: [`${num(c.different.files)} files differ (size or date)`, moved, extra, lib.warn].filter(Boolean).join(", ") };
   const ver = c.verified && c.verified.files === c.identical.files && c.identical.files ? ", verified by checksums" : "";
-  if (moved || extra) return { cls: "warn", text: `Complete, but not identical: ${[moved, extra].filter(Boolean).join(", ")}${ver}` };
+  if (moved || extra) return { cls: "warn", text: `${lib.warn ? "Not identical" : "Complete, but not identical"}: ${[moved, extra, lib.warn].filter(Boolean).join(", ")}${ver}` };
+  if (lib.warn) return { cls: "warn", text: `All listed files are identical, but ${lib.warn}${ver}` };
   return { cls: "ok", text: "Identical copy" + ver };
 }
 const tallyTxt = t => `${num(t.files)} · ${bytes(t.bytes)}`;
@@ -1006,7 +1018,10 @@ function syncJobs(id, copy, m) {
       // Differences without a job are named: "no job needed" is only for a copy with none.
       const why = [m.different.files ? `${num(m.different.files)} files differ but are not newer on the primary.` : "",
         m.moved.files ? `${num(m.moved.files)} files are in other folders on the copy, with special characters in their names that FreeFileSync could confuse with other files.` : "",
-        m.only_copy.files ? `${num(m.only_copy.files)} files are only on the copy, inside application libraries or with special characters in their names.` : ""].filter(Boolean);
+        m.only_copy.files ? `${num(m.only_copy.files)} files are only on the copy, inside application libraries or with special characters in their names.` : "",
+        m.libraries?.some(l => l.state === "incomplete") ? "Libraries are incomplete: quit the app that uses them, then mirror the whole primary to the copy in FreeFileSync (it skips what is already there) and check the deletions it lists before you start." : "",
+        m.libraries?.some(l => ["differs", "unreadable"].includes(l.state)) ? "Some libraries differ or could not be read completely: see the table above." : "",
+        m.libraries_unchecked ? "Libraries were checked only for their originals: rescan both drives to compare the rest." : ""].filter(Boolean);
       return `<p class="sub">${why.length ? `No job for these differences; look at them yourself. ${why.join(" ")}` : "No job needed: the copy has everything the primary has."}</p>`;
     }
     let free = v.free_bytes;
@@ -1050,8 +1065,11 @@ function compareView(b, id, copy) {
       <div class="tw"><table><tr><th></th>${cats.map(c => `<th class="r">${c[1]}</th>`).join("")}</tr>
         <tr><td><b>Whole volume</b></td>${cats.map(c => `<td class="r num ${m[c[0]].files && c[2] === "bad" ? "badt" : m[c[0]].files && c[2] === "warn" ? "warnt" : ""}">${m[c[0]].files ? tallyTxt(m[c[0]]) : "–"}</td>`).join("")}</tr>
         ${m.folders.map(f => `<tr><td>${esc(f.name || "(root files)")}</td>${cats.map(c => `<td class="r num ${f[c[0]].files && c[2] === "bad" ? "badt" : f[c[0]].files && c[2] === "warn" ? "warnt" : "sub"}">${f[c[0]].files ? tallyTxt(f[c[0]]) : "–"}</td>`).join("")}</tr>`).join("")}</table></div>
+      ${m.libraries?.length ? `<h2>Libraries, apart from the originals</h2><p class="sub">Databases, edited versions, previews: compared by number of files and size, not file by file.</p>
+        <div class="tw"><table><tr><th>Library</th><th class="r">Primary</th><th class="r">Copy</th><th></th></tr>${m.libraries.map(l => `<tr><td>${esc(l.name)}</td><td class="r num">${tallyTxt(l.primary)}</td>
+          <td class="r num">${l.copy ? tallyTxt(l.copy) : "–"}</td><td>${pill(...({ same: ["ok", "Same"], incomplete: ["bad", "Incomplete"], differs: ["warn", "Different"], unreadable: ["warn", "Not fully readable"] }[l.state]))}</td></tr>`).join("")}</table></div>` : ""}
       ${syncJobs(id, copy, m)}
-      <h2>Files</h2>${["content_differs", "only_primary", "different", "moved", "only_copy"].map(k => list(k, m.examples[k] || [])).join("") || `<p class="sub">Nothing to list: the copy is identical.</p>`}`; })}`;
+      <h2>Files</h2>${["content_differs", "only_primary", "different", "moved", "only_copy"].map(k => list(k, m.examples[k] || [])).join("") || `<p class="sub">No differences in the listed files.</p>`}`; })}`;
 }
 
 // ---------- super drive ----------
@@ -1355,7 +1373,7 @@ function helpPage() {
       "<b>Copies tab</b>: each file counted once. A backup is <b>complete</b> for a file when its primary and copy both hold it. With one, the file's copies on a Mac or on drives outside it can go; with two, you choose the backup to remove it from. Jobs list each file by name (never a whole folder), skip files inside libraries, and send them to the Trash.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
-      "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed; hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;
+      "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed, and the rest is counted after the scan is saved, so an incomplete library on a copy is reported; hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;
 }
 
 load();

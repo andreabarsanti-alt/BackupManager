@@ -58,7 +58,7 @@ struct ScanRecord: Codable {
     var usedBytes: Int64?         // space used on the volume when it was scanned
     var damaged: [String]?        // files (at most 200) whose name is in a folder but whose record cannot be read: filesystem damage
     var damagedCount: Int?
-    var unlisted: [UnlistedPlace]?   // where the space not listed is, when it is much (Space.swift)
+    var unlisted: [UnlistedPlace]?   // the same, in scans until version 1.7.0; now in LibraryRecord
 }
 
 enum Kind {
@@ -98,11 +98,12 @@ enum Scanner {
 
     /// List every file under `mount`. `progress(files, bytes, folder)` is called every 2,000 files.
     static func scan(mount: String, shouldStop: () -> Bool, progress: (Int, Int64, String) -> Void)
-        -> (files: [FileEntry], skipped: Skipped, errors: [String], folders: Int, stopped: Bool, unwalked: [String], damaged: [String]) {
+        -> (files: [FileEntry], skipped: Skipped, errors: [String], folders: Int, stopped: Bool, unwalked: [String], damaged: [String], libraries: [String]) {
         var out: [FileEntry] = []
         var skipped = Skipped()
         var errors: [String] = []
         var folders = 0, unwalked: [String] = []      // unwalked: folders skipped whole
+        var libraries: [String] = []                  // application libraries found
         var walked = [""], given: [String: Int] = [:]  // folders walked, and how many items the enumerator gave for each
         // The enumerator reports fully resolved paths (e.g. /private/var/… for /var/…): use realpath for the prefix.
         let real = realpath(mount, nil).map { p -> String in defer { free(p) }; return String(cString: p) } ?? mount
@@ -112,10 +113,10 @@ enum Scanner {
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { url, _ in
             if errors.count < 200 { errors.append(String(url.path.dropFirst(prefix.count))) }
             return true
-        }) else { return ([], skipped, ["Cannot list \(mount)"], 0, false, [], []) }
+        }) else { return ([], skipped, ["Cannot list \(mount)"], 0, false, [], [], []) }
         var bytes: Int64 = 0, n = 0
         for case let url as URL in e {
-            if n % 512 == 0 && shouldStop() { return (out, skipped, errors, folders, true, unwalked, []) }
+            if n % 512 == 0 && shouldStop() { return (out, skipped, errors, folders, true, unwalked, [], []) }
             let rel = String(url.path.dropFirst(prefix.count))
             let parts = rel.split(separator: "/", omittingEmptySubsequences: true)
             guard let name = parts.last.map(String.init) else { continue }
@@ -143,6 +144,7 @@ enum Scanner {
                 func other(_ s: Int64) { var t = skipped.libraryOther ?? Tally(); t.add(s); skipped.libraryOther = t }
                 if isDir {
                     if inside.isEmpty {                                   // the library itself
+                        libraries.append(rel)
                         if isPreviews { e.skipDescendants(); other(0); unwalked.append(rel) } else { folders += 1 }
                         continue
                     }
@@ -161,13 +163,13 @@ enum Scanner {
         let left = Set(unwalked)
         var damaged: [String] = []
         for (i, dir) in walked.enumerated() where !left.contains(dir) {
-            if i % 256 == 0 && shouldStop() { return (out, skipped, errors, folders, true, unwalked, []) }
+            if i % 256 == 0 && shouldStop() { return (out, skipped, errors, folders, true, unwalked, [], []) }
             damaged += unreadable(in: prefix + dir, given: given[dir] ?? 0).map { dir.isEmpty ? $0 : dir + "/" + $0 }
         }
         // A drive unplugged meanwhile is not a damaged one.
         if access(prefix, F_OK) != 0 { damaged = [] }
         out.sort { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
-        return (out, skipped, errors, folders, false, unwalked, damaged.sorted())
+        return (out, skipped, errors, folders, false, unwalked, damaged.sorted(), libraries)
     }
 
     /// Names in a folder whose file record cannot be read. The enumerator leaves them out without an error, so a damaged
@@ -330,6 +332,7 @@ extension Database {
         try? FileManager.default.removeItem(at: filesDir.appendingPathComponent("\(uuid).tsv"))
         try? FileManager.default.removeItem(at: filesDir.appendingPathComponent(uuid))
         try? FileManager.default.removeItem(at: scansDir.appendingPathComponent("\(uuid).jsonl"))
+        forgetLibraries(uuid)
     }
 
     /// data/settings.json — `show_first`: top-level folders listed first (default ["PHOTOS"]).

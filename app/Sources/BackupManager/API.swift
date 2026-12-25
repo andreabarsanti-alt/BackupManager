@@ -102,6 +102,7 @@ final class API {
         var progress: Double? = nil      // 0…1 when the check reports it (speed test, surface read)
         var surface: SurfaceState? = nil
         var checksum: ChecksumState? = nil
+        var measuring: Int? = nil        // a scan already saved, now measuring what it did not list: items so far
     }
     struct DrivesView: Encodable {
         var disks: [DiskView]
@@ -436,7 +437,7 @@ final class API {
                 : db.readings(v.diskId).last { $0.volumes.contains { $0.uuid == v.uuid } }?.volumes.first { $0.uuid == v.uuid }?.usedBytes
             return VolumeContentView(volume: v, diskLabel: disks[v.diskId]?.label ?? v.diskId, mount: mounted[v.uuid],
                                      lastScan: scans.last, scanCount: scans.count,
-                                     space: Space.check(complete, used: reading),
+                                     space: Space.check(complete, used: reading, places: db.libraries(v.uuid, scan: complete)?.unlisted),
                                      damaged: complete?.damaged, damagedCount: complete?.damagedCount)
         }.sorted { ($0.diskLabel, $0.volume.name) < ($1.diskLabel, $1.volume.name) }
     }
@@ -547,16 +548,12 @@ final class API {
                 if !r.damaged.isEmpty { rec.damaged = Array(r.damaged.prefix(200)); rec.damagedCount = r.damaged.count }
                 do { try self.db.saveFileList(uuid, r.files) }
                 catch { rec.status = "failed"; rec.message = "Could not save the file list: \(error.localizedDescription)" }
-                // Much more used than listed: find where it is.
-                if t.device != "mac", let used = Space.used(mv.mount) {
-                    rec.usedBytes = used
-                    if Space.large(used - bytes, used: used) {
-                        rec.unlisted = Space.measure(mv.mount, r.unwalked,
-                                                     shouldStop: { self.jobsLock.lock(); defer { self.jobsLock.unlock() }; return self.stopRequested.contains(key) },
-                                                     progress: { n, name in self.updateJob(key) { $0.detail = "Measuring the space not listed: \(n) items · \(name)" } })
-                    }
-                }
+                if t.device != "mac" { rec.usedBytes = Space.used(mv.mount) }
             }
+            // What the scan did not list: libraries' other files, and where the space is when much more is used than listed.
+            // The scan is saved first: this can take minutes.
+            let gap = rec.usedBytes.map { Space.large($0 - bytes, used: $0) } ?? false
+            let measure = rec.status == "complete" && t.device != "mac"
             var problems: [String] = []
             do { try self.db.addScan(uuid, rec) }
             catch { problems.append("the scan of \(self.volumeLabel(uuid)) could not be added to its history (\(error.localizedDescription)): its summary still shows the previous scan") }
@@ -572,11 +569,50 @@ final class API {
                     catch { problems.append("\(self.volumeLabel(uuid)) was scanned but could not be read afterwards (\(error.localizedDescription)): press Read to update its space") }
                 } else { problems.append("\(self.volumeLabel(uuid)) was disconnected before it could be read after its scan: press Read when it is connected") }
             }
-            if !problems.isEmpty { self.jobsLock.lock(); self.lastError = problems.joined(separator: "; "); self.jobsLock.unlock() }
-            self.git.commitData(msg)
+            func tell() { if !problems.isEmpty { self.jobsLock.lock(); self.lastError = problems.joined(separator: "; "); self.jobsLock.unlock() }; problems = [] }
+            tell()
+            if measure && (gap || !r.libraries.isEmpty) {
+                self.git.commitData(msg)
+                self.updateJob(key) { $0.measuring = 0; $0.detail = "The scan is saved. Measuring libraries…" }
+                DispatchQueue.main.async { self.onChange?() }
+                do {
+                    if let m = try self.measureUnlisted(mv.mount, r.libraries, r.unwalked, gap: gap, key: key) {
+                        try self.db.addLibraries(uuid, LibraryRecord(scannedAt: rec.scannedAt, at: isoNow(), libraries: m.libraries, unlisted: m.unlisted))
+                        self.git.commitData("Measured the libraries of \(self.volumeLabel(uuid))")
+                    }
+                } catch { problems.append("\(self.volumeLabel(uuid)) was scanned, but its libraries were not measured: \(error.localizedDescription)") }
+                tell()
+            } else {
+                if measure {
+                    do { try self.db.addLibraries(uuid, LibraryRecord(scannedAt: rec.scannedAt, at: isoNow(), libraries: [], unlisted: nil)) }
+                    catch { problems.append("could not record that \(self.volumeLabel(uuid)) has no libraries (\(error.localizedDescription))"); tell() }
+                }
+                self.git.commitData(msg)
+            }
             self.jobsLock.lock(); self.stopRequested.remove(key); self.jobsLock.unlock()
             self.setJob(key, nil)
         }
+    }
+
+    /// The second part of a scan. Nil when stopped.
+    private func measureUnlisted(_ mount: String, _ libraries: [String], _ unwalked: [String], gap: Bool, key: String) throws
+        -> (libraries: [LibraryTotal], unlisted: [UnlistedPlace]?)? {
+        let stop = { () -> Bool in self.jobsLock.lock(); defer { self.jobsLock.unlock() }; return self.stopRequested.contains(key) }
+        guard let libs = Libraries.measure(mount, libraries, unwalked: unwalked, shouldStop: stop, progress: { n, name in
+            self.updateJob(key) { $0.measuring = n; $0.detail = "The scan is saved. Measuring libraries: \(name)" }
+        }) else { return nil }
+        var places: [UnlistedPlace]?
+        if gap {
+            let rest = unwalked.filter { u in !libraries.contains { u == $0 || u.hasPrefix($0 + "/") } }
+            guard let other = Space.measure(mount, rest, shouldStop: stop, progress: { n, name in
+                self.updateJob(key) { $0.measuring = n; $0.detail = "The scan is saved. Measuring the space not listed: \(name)" }
+            }) else { return nil }
+            places = (other + libs.map { UnlistedPlace(kind: "library", name: $0.name, files: $0.files, bytes: $0.diskBytes, unreadable: $0.unreadable) })
+                .filter { $0.bytes > 0 || $0.unreadable > 0 }.sorted { ($0.bytes, $1.name) > ($1.bytes, $0.name) }
+        }
+        // Unplugged meanwhile: what was counted is not the whole.
+        guard diskPresent(mount: mount) else { throw AppError("the drive was disconnected.") }
+        return (libs, places)
     }
 
     // MARK: Backups and super drive
@@ -593,15 +629,22 @@ final class API {
 
     private var comparisons: [String: Comparison] = [:]
     func comparison(_ primary: String, _ copy: String) -> Comparison? {
-        let key = "\(primary)|\(copy)|\(db.fileListStamp(primary)?.timeIntervalSince1970 ?? 0)|\(db.fileListStamp(copy)?.timeIntervalSince1970 ?? 0)|\(db.checksumStamp(primary))|\(db.checksumStamp(copy))"
+        let key = "\(primary)|\(copy)|\(db.fileListStamp(primary)?.timeIntervalSince1970 ?? 0)|\(db.fileListStamp(copy)?.timeIntervalSince1970 ?? 0)|\(db.scanStamp(primary))|\(db.scanStamp(copy))|\(db.checksumStamp(primary))|\(db.checksumStamp(copy))"
         treeLock.lock(); let cached = comparisons[key]; treeLock.unlock()
         if let cached { return cached }
         guard let p = try? tree(primary).files, let c = try? tree(copy).files else { return nil }
         var r = compareVolumes(p, c)
         let cp = db.checksums(primary), cc = db.checksums(copy)
         if !cp.isEmpty && !cc.isEmpty { verifyByChecksum(&r, p, c, cp, cc) }
-        r.primaryScan = db.scans(primary).last { $0.status == "complete" }?.scannedAt
-        r.copyScan = db.scans(copy).last { $0.status == "complete" }?.scannedAt
+        let ps = db.scans(primary).last { $0.status == "complete" }, cs = db.scans(copy).last { $0.status == "complete" }
+        r.primaryScan = ps?.scannedAt
+        r.copyScan = cs?.scannedAt
+        // Inside libraries the lists have only the originals: the rest is compared by number of files and size.
+        let pl = db.libraries(primary, scan: ps), cl = db.libraries(copy, scan: cs)
+        if let pl, let cl { r.libraries = Libraries.compare(pl.libraries, cl.libraries) }
+        else if pl.map({ !$0.libraries.isEmpty }) ?? ((ps?.skipped.libraryOther?.files ?? 0) > 0 || p.contains { FreeFileSync.library($0.path) != nil }) {
+            r.librariesUnchecked = (pl == nil ? ["primary"] : []) + (cl == nil ? ["copy"] : [])
+        }
         treeLock.lock(); comparisons[key] = r; treeLock.unlock()
         return r
     }

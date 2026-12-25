@@ -79,10 +79,10 @@ enum Space {
     }
 
     /// `scan`: the volume's last complete scan; `used`: for scans that did not record it, from the drive's last reading.
-    static func check(_ scan: ScanRecord?, used reading: Int64?) -> SpaceCheck? {
+    static func check(_ scan: ScanRecord?, used reading: Int64?, places measured: [UnlistedPlace]? = nil) -> SpaceCheck? {
         guard let s = scan, let used = s.usedBytes ?? reading, used > 0 else { return nil }
-        let gap = max(0, used - s.bytes)
-        return SpaceCheck(used: used, listed: s.bytes, gap: gap, large: large(gap, used: used), places: s.unlisted,
-                          unexplained: s.unlisted.map { max(0, gap - $0.reduce(0) { $0 + $1.bytes }) })
+        let gap = max(0, used - s.bytes), places = measured ?? s.unlisted
+        return SpaceCheck(used: used, listed: s.bytes, gap: gap, large: large(gap, used: used), places: places,
+                          unexplained: places.map { max(0, gap - $0.reduce(0) { $0 + $1.bytes }) })
     }
 }

@@ -104,6 +104,8 @@ struct Comparison: Codable {
     var verified: Tally? = nil        // identical files whose checksums match on both sides
     var contentDiffers: Tally? = nil  // same path, size and date, but different checksums
     var unverified: Tally? = nil      // identical files without a checksum on one side
+    var libraries: [LibraryDiff]? = nil     // the primary's libraries, apart from the originals; nil: not measured on both sides
+    var librariesUnchecked: [String]? = nil // there are libraries, but these sides' last scan did not measure them (primary, copy)
 }
 
 /// With checksums on both volumes: identical files (same path, size, date) are verified by content.

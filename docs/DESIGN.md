@@ -95,6 +95,7 @@ what was observed when the user pressed Read. A **Mac folder** is stored like a 
 | `checks/<disk id>.jsonl` | One line per check run |
 | `files/<volume id>.tsv` | Every file: path, size, date |
 | `scans/<volume id>.jsonl` | One line per scan |
+| `libraries/<volume id>.jsonl` | One line per measurement of the libraries, after a scan |
 | `checksums/<volume UUID>.tsv` | SHA-256 of every file |
 | `backups.json` | Primary volumes and their copies |
 | `folders.json` | Mac folders to back up |
@@ -153,7 +154,14 @@ tree from the paths.
 library_other: {files, bytes}}, `errors` (unreadable folders), `damaged` (≤ 200 paths) and
 `damaged_count` (files named in a folder whose record cannot be read; absent when none), `added` / `removed` / `modified` {files, bytes, examples (≤ 200
 paths)} versus the previous list. A stopped scan keeps the previous list. `used_bytes`: space used on the volume; `unlisted`
-[{kind (trash | system | library), name, files, bytes, unreadable}]: where the space not listed is, when it is much.
+[{kind (trash | system | library), name, files, bytes, unreadable}]: where the space not listed is (until version 1.7.0; now in
+`libraries/`).
+
+### libraries/
+
+`libraries/<volume id>.jsonl`, one line per measurement after a complete scan of a drive: `scanned_at` (the scan it completes), `at`,
+`libraries` [{name, files, bytes, disk_bytes, unreadable}]: what each application library holds besides the originals the scan
+listed; `unlisted` [{kind, name, files, bytes, unreadable}]: where the space not listed is, when it is much.
 
 ### checksums/
 
@@ -187,9 +195,12 @@ kernel I/O-error messages in the macOS log, USB link below the enclosure's capab
 details when smartmontools is installed.
 
 **After each scan** (`Space.swift`): the space used is compared with the files listed. When over 10 GB and over 5 % of it is not
-listed, the folders the scan did not walk (every account's Trash, system folders, libraries' previews) are measured, and a large
+listed, the folders the scan did not walk (every account's Trash, system folders) are measured, and a large
 Trash, large system folders or space that nothing accounts for are shown in yellow under the drive's space. This does not change the
 health verdict: it says nothing about the drive's condition. For older scans the drive's last reading is used.
+
+**Libraries** (`Libraries.swift`): after every complete scan of a drive, what each library holds besides its originals is counted. The scan
+is saved and committed first, because this can take minutes on a slow drive; it can be skipped, and the scan stays complete.
 
 **During each scan**: macOS leaves files whose record is lost out of a folder's listing without an error, as if they were deleted. So
 each folder's names are counted against the files listed, and any name that cannot be read is reported as damaged.
@@ -256,7 +267,9 @@ confirms.
 A copy is compared with its primary from the last complete scans: files with the same path are *identical* (same size and date)
 or *different*; the rest are *missing on the copy* or *only on the copy*, except pairs with the same name, size and date in
 different folders, which are *moved*. Shown per top-level folder. Verdict: missing files → Incomplete; different, moved or only
-on the copy → Watch (yellow); otherwise Identical. A warning appears when the two scans are more than 30 days apart.
+on the copy → Watch (yellow); otherwise Identical. Inside libraries only the originals are compared this way; the rest is compared by
+number of files and size: fewer files on the copy → Incomplete, other differences → Watch, and a last scan without this measurement →
+Watch (never Identical). A warning appears when the two scans are more than 30 days apart.
 
 ### Mac folders
 
