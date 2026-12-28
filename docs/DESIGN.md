@@ -1,7 +1,7 @@
 # Backup Manager: Design
 
 How the app works inside and why. Using, installing and building it: [README](../README.md).
-Living document, last updated 23 December 2026.
+Living document, last updated 28 December 2026.
 
 1. [Purpose](#1-purpose)
 2. [Principles](#2-principles)
@@ -160,8 +160,8 @@ paths)} versus the previous list. A stopped scan keeps the previous list. `used_
 ### libraries/
 
 `libraries/<volume id>.jsonl`, one line per measurement after a complete scan of a drive: `scanned_at` (the scan it completes), `at`,
-`libraries` [{name, files, bytes, disk_bytes, unreadable}]: what each application library holds besides the originals the scan
-listed; `unlisted` [{kind, name, files, bytes, unreadable}]: where the space not listed is, when it is much.
+`libraries` [{name, files, bytes, disk_bytes, unreadable, cache {files, bytes}}]: what each application library holds besides the originals
+the scan listed (`cache`: the part the app makes again; absent before 1.8.1); `unlisted` [{kind, name, files, bytes, unreadable}]: where the space not listed is, when it is much.
 
 ### checksums/
 
@@ -269,7 +269,10 @@ or *different*; the rest are *missing on the copy* or *only on the copy*, except
 different folders, which are *moved*. Shown per top-level folder. Verdict: missing files → Incomplete; different, moved or only
 on the copy → Watch (yellow); otherwise Identical. Inside libraries only the originals are compared this way; the rest is compared by
 number of files and size: fewer files on the copy → Incomplete, other differences → Watch, and a last scan without this measurement →
-Watch (never Identical). A warning appears when the two scans are more than 30 days apart.
+Watch (never Identical). What the apps make again does not count (`Libraries.isDisposable`, `isCache`): Lightroom's previews and helper
+`.lrdata`; `Render Files`, `Transcoded Media`, `Analysis Files` in Final Cut and iMovie libraries; `resources/derivatives` and
+`resources/caches` in Photos libraries. Databases, edited versions and exports do count. Measurements without `cache` are compared whole
+(except the `.lrdata`), until both drives are scanned again. A warning appears when the two scans are more than 30 days apart.
 
 ### Mac folders
 

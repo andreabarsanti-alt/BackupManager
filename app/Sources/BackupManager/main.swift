@@ -438,6 +438,14 @@ func runCLI() -> Never {
         out(Out(used: Space.used(m), listed: r.files.reduce(0) { $0 + $1.size }, places: Space.measure(m, r.unwalked, shouldStop: { false }, progress: { _, _ in }), errors: r.errors))
         exit(0)
     }
+    // --print-libraries <primary folder> <copy folder>: their libraries compared, apart from the originals (records nothing).
+    if let i = args.firstIndex(of: "--print-libraries"), i + 2 < args.count {
+        func totals(_ m: String) -> [LibraryTotal] {
+            let r = Scanner.scan(mount: m, shouldStop: { false }, progress: { _, _, _ in })
+            return Libraries.measure(m, r.libraries, unwalked: r.unwalked, shouldStop: { false }, progress: { _, _ in }) ?? []
+        }
+        out(Libraries.compare(totals(args[i + 1]), totals(args[i + 2]))); exit(0)
+    }
     // --print-checksums <folder> --data <folder>: checksum a folder the way a volume run does (test aid; uses id TEST).
     if let m = opt("--print-checksums"), let d = opt("--data") {
         let db = Database(root: URL(fileURLWithPath: d))
@@ -522,7 +530,7 @@ func runCLI() -> Never {
 // Files in a data folder shared by several accounts must be writable by the group; git, started by the app, follows.
 umask(0o002)
 
-if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--watch-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
+if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--watch-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--print-libraries", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
 
 // An unknown command-line option must not open the app by accident (Finder and `open` pass none of these).
 if let o = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--") && $0 != "--route" }) { print("Unknown option \(o)"); exit(2) }

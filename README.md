@@ -19,6 +19,7 @@ How it works inside (data files, rules, decisions): [docs/DESIGN.md](docs/DESIGN
   **checksums**, a SHA-256 fingerprint of every file, about once a year, to catch files that changed silently.
 - **Backups**: a primary volume and its copies, suggested by the app and confirmed by you. Each copy is compared file by
   file (identical, missing, different, moved, extra), and marked as verified by content where checksums match.
+  Previews, renders and caches that Lightroom, Photos, Final Cut and iMovie make again are not needed on a copy.
 - **Volume content**: scan a connected volume (every file with size and date; in photo and video libraries only the
   originals; hidden files included, system files only counted), browse its folders, search all volumes, see what changed per scan.
 - **Mac folders**: folders on a Mac that need backing up. Each shows how many files have no copy on any drive yet, and

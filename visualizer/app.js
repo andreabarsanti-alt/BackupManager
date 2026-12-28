@@ -957,8 +957,8 @@ function searchPage(q) {
 function libraryNotes(c) {
   const L = c.libraries || [], of = s => L.filter(l => l.state === s), n = (l, w) => `${num(l.length)} librar${l.length === 1 ? "y" : "ies"} ${w}`;
   const inc = of("incomplete"), dif = of("differs"), un = of("unreadable");
-  const short = inc.reduce((a, l) => a + Math.max(0, l.primary.bytes - (l.copy?.bytes || 0)), 0);
-  return { bad: inc.length ? n(inc, `incomplete on the copy (${num(inc.reduce((a, l) => a + l.primary.files - (l.copy?.files || 0), 0))} files, about ${bytes(short)} missing)`) : "",
+  const short = inc.reduce((a, l) => a + l.missing.bytes, 0);
+  return { bad: inc.length ? n(inc, `incomplete on the copy (${num(inc.reduce((a, l) => a + l.missing.files, 0))} files, about ${bytes(short)} missing)`) : "",
     warn: [dif.length ? n(dif, "with different contents besides the originals") : "", un.length ? n(un, "could not be read completely") : "",
       c.libraries_unchecked ? `libraries checked only for their originals: rescan the ${c.libraries_unchecked.join(" and the ")}` : ""].filter(Boolean).join(", ") };
 }
@@ -1065,9 +1065,10 @@ function compareView(b, id, copy) {
       <div class="tw"><table><tr><th></th>${cats.map(c => `<th class="r">${c[1]}</th>`).join("")}</tr>
         <tr><td><b>Whole volume</b></td>${cats.map(c => `<td class="r num ${m[c[0]].files && c[2] === "bad" ? "badt" : m[c[0]].files && c[2] === "warn" ? "warnt" : ""}">${m[c[0]].files ? tallyTxt(m[c[0]]) : "–"}</td>`).join("")}</tr>
         ${m.folders.map(f => `<tr><td>${esc(f.name || "(root files)")}</td>${cats.map(c => `<td class="r num ${f[c[0]].files && c[2] === "bad" ? "badt" : f[c[0]].files && c[2] === "warn" ? "warnt" : "sub"}">${f[c[0]].files ? tallyTxt(f[c[0]]) : "–"}</td>`).join("")}</tr>`).join("")}</table></div>
-      ${m.libraries?.length ? `<h2>Libraries, apart from the originals</h2><p class="sub">Databases, edited versions, previews: compared by number of files and size, not file by file.</p>
+      ${m.libraries?.length ? `<h2>Libraries, apart from the originals</h2><p class="sub">Databases, edited versions, previews: compared by number of files and size, not file by file.
+        Lightroom's previews and helper files, and the render, proxy, thumbnail and cache files of Final Cut, iMovie and Photos, are not needed on a copy: the apps make them again.</p>
         <div class="tw"><table><tr><th>Library</th><th class="r">Primary</th><th class="r">Copy</th><th></th></tr>${m.libraries.map(l => `<tr><td>${esc(l.name)}</td><td class="r num">${tallyTxt(l.primary)}</td>
-          <td class="r num">${l.copy ? tallyTxt(l.copy) : "–"}</td><td>${pill(...({ same: ["ok", "Same"], incomplete: ["bad", "Incomplete"], differs: ["warn", "Different"], unreadable: ["warn", "Not fully readable"] }[l.state]))}</td></tr>`).join("")}</table></div>` : ""}
+          <td class="r num">${l.copy ? tallyTxt(l.copy) : "–"}</td><td>${pill(...({ same: ["ok", "Same"], cache: ["", l.copy ? "Only previews or caches differ" : "Not needed on the copy"], incomplete: ["bad", "Incomplete"], differs: ["warn", "Different"], unreadable: ["warn", "Not fully readable"] }[l.state]))}</td></tr>`).join("")}</table></div>` : ""}
       ${syncJobs(id, copy, m)}
       <h2>Files</h2>${["content_differs", "only_primary", "different", "moved", "only_copy"].map(k => list(k, m.examples[k] || [])).join("") || `<p class="sub">No differences in the listed files.</p>`}`; })}`;
 }
@@ -1373,7 +1374,7 @@ function helpPage() {
       "<b>Copies tab</b>: each file counted once. A backup is <b>complete</b> for a file when its primary and copy both hold it. With one, the file's copies on a Mac or on drives outside it can go; with two, you choose the backup to remove it from. Jobs list each file by name (never a whole folder), skip files inside libraries, and send them to the Trash.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
-      "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed, and the rest is counted after the scan is saved, so an incomplete library on a copy is reported; hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;
+      "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed, and the rest is counted after the scan is saved, so an incomplete library on a copy is reported (previews, renders and caches the apps make again do not count); hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;
 }
 
 load();
