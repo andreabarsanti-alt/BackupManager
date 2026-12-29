@@ -38,12 +38,13 @@ enum Libraries {
     }
 
     /// Folders inside a library (path from it, lowercase) that hold only what the app makes again from the originals. Not
-    /// among them: databases, edited versions (Photos' resources/renders, the Previews of iPhoto and Aperture), exports.
+    /// among them: databases, edited versions (Photos' resources/renders, the Previews of iPhoto and Aperture), exports,
+    /// and Final Cut's transcoded media: a proxy may be kept on purpose instead of a 4K original (see Caches.swift).
     static func isCache(_ inside: String, of library: String) -> Bool {
         let last = inside.split(separator: "/").last.map(String.init) ?? ""
         switch (library as NSString).pathExtension.lowercased() {
         case "photoslibrary": return inside == "resources/derivatives" || inside == "resources/caches"
-        case "fcpbundle", "imovielibrary": return ["render files", "transcoded media", "analysis files"].contains(last)
+        case "fcpbundle", "imovielibrary": return ["render files", "analysis files"].contains(last)
         default: return false
         }
     }

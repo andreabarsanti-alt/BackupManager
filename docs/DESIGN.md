@@ -219,6 +219,10 @@ before names existed). A replacement Mac may take an old Mac's name and with it 
 kernel I/O-error messages in the macOS log, USB link below the enclosure's capability, hubs, hardware and volume changes, SMART
 details when smartmontools is installed.
 
+**When the app reads by itself:** after every scan of a drive (also one you stopped) and every finished check. A reading after a check is marked
+`after` and left out of the time-per-read comparison, which the check's own reads would distort. While a drive is connected, Drives
+shows its space as it is now, not as in the last reading.
+
 **After each scan** (`Space.swift`): the space used is compared with the files listed. When over 10 GB and over 5 % of it is not
 listed, the folders the scan did not walk (every account's Trash, system folders) are measured, and a large
 Trash, large system folders or space that nothing accounts for are shown in yellow under the drive's space. This does not change the
@@ -278,10 +282,18 @@ when a folder was created, moved or renamed) and compares them with the file lis
 
 ### Empty folders
 
-`EmptyFolders.swift`, the only place where the app itself changes a drive. A connected volume is looked at when its Volume content
+`EmptyFolders.swift`: with `Caches.swift`, the only places where the app itself changes a drive. A connected volume is looked at when its Volume content
 page is shown (about a second; nothing is stored). Empty = only empty folders and leftover files (`junkNames`, small `._` files);
 anything in doubt is content: other hidden items, links, other volumes, packages, libraries, names that cannot be read. The outermost
 folder is moved to the volume's Trash, after being checked again. Scans list only files, so cleaning does not make one out of date.
+
+### Video caches
+
+`Caches.swift`. In the Final Cut and iMovie libraries of the last scan, looked at when the volume's page is shown. `Render Files` and
+`Analysis Files` of an event are offered only when it has originals and none is a link that leads nowhere. `Transcoded Media` (proxies,
+optimized media) is never removed, only shown: it can be the last copy of a video, and a file name does not prove that an original is
+the same one. Checked again before the content of these folders goes to the Trash; refused while Final Cut or iMovie is open. Scans never
+list these files, so the scan stays right, apart from the space used.
 
 ### Verdict
 
@@ -315,7 +327,7 @@ different folders, which are *moved*. Shown per top-level folder. Verdict: missi
 on the copy → Watch (yellow); otherwise Identical. Inside libraries only the originals are compared this way; the rest is compared by
 number of files and size: fewer files on the copy → Incomplete, other differences → Watch, and a last scan without this measurement →
 Watch (never Identical). What the apps make again does not count (`Libraries.isDisposable`, `isCache`): Lightroom's previews and helper
-`.lrdata`; `Render Files`, `Transcoded Media`, `Analysis Files` in Final Cut and iMovie libraries; `resources/derivatives` and
+`.lrdata`; `Render Files`, `Analysis Files` (not `Transcoded Media`: a proxy may be kept instead of its original) in Final Cut and iMovie libraries; `resources/derivatives` and
 `resources/caches` in Photos libraries. Databases, edited versions and exports do count. Measurements without `cache` are compared whole
 (except the `.lrdata`), until both drives are scanned again. A warning appears when the two scans are more than 30 days apart.
 

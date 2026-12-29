@@ -1,7 +1,7 @@
 # Backup Manager
 
 A small macOS app that keeps a record of your backup drives: what they are, how healthy they are, what is on
-them, and whether every file has a copy. It only reads drives (except for moving empty folders to the Trash when you ask); copying and deleting are done by you, in
+them, and whether every file has a copy. It only reads drives (except for moving empty folders and video caches to the Trash when you ask); copying and deleting are done by you, in
 FreeFileSync, from jobs the app prepares.
 
 The code and releases are here. The record itself is a small text database in a private git repository of your own,

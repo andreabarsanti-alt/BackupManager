@@ -301,7 +301,10 @@ final class AutoSync: @unchecked Sendable {
                 over.signal()
             }
             if over.wait(timeout: .now() + 5) == .timedOut { run.kill(); SyncRun.current?.kill() }
-            DispatchQueue.main.async(execute: done)
+            // Not through the main queue: when the quit itself began in a block of that queue (Update.relaunch), the app is
+            // still inside it, waiting for this answer, and a second block would never run.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), [CFRunLoopMode.commonModes.rawValue, RunLoop.Mode.modalPanel.rawValue as CFString] as CFArray, done)
+            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
     }
 }

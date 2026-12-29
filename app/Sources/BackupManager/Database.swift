@@ -75,6 +75,7 @@ struct Reading: Codable {
     var connection: ConnectionInfo?
     var changes: [String]?           // hardware or volume changes since the previous reading
     var volumes: [Volume]
+    var after: String?              // made by itself right after this check (fsck, speed, surface, checksum): its time per read is the check's
 }
 
 final class Database {
@@ -149,7 +150,7 @@ final class Database {
     /// Record a reading of a connected disk: create or update its disk and volume records and
     /// append one line to its readings. Returns the disk id.
     @discardableResult
-    func record(_ s0: DiskSnapshot, smart: SmartDetails? = nil, log: LogSummary? = nil) throws -> String {
+    func record(_ s0: DiskSnapshot, smart: SmartDetails? = nil, log: LogSummary? = nil, after: String? = nil) throws -> String {
         lock.lock(); defer { lock.unlock() }
         var s = s0
         // SMART reports the disk's own identity even when the USB bridge hides it.
@@ -184,7 +185,7 @@ final class Database {
         let r = Reading(readAt: now, device: s.device, busProtocol: s.busProtocol, smartStatus: s.smartStatus,
                         io: s.io, smart: smart, log: log, connection: s.connection, changes: changes.isEmpty ? nil : changes,
                         volumes: s.volumes.map { .init(uuid: $0.uuid, name: $0.name, mount: $0.mount, device: $0.device, mountedAt: $0.mountedAt,
-                                                       totalBytes: $0.totalBytes, usedBytes: $0.usedBytes, freeBytes: $0.freeBytes) })
+                                                       totalBytes: $0.totalBytes, usedBytes: $0.usedBytes, freeBytes: $0.freeBytes) }, after: after)
         try save(disks, disksFile)
         try save(vols, volumesFile)
         try append(r, readingsFile(id))

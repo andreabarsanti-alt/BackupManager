@@ -20,6 +20,7 @@ import AppKit
 ///   POST   /api/volumes/<uuid>/checksum    {action: start | resume | pause}  SHA-256 of every file of the last scan
 ///   POST   /api/volumes/<uuid>/scan        list every file (read-only)    POST /api/volumes/<uuid>/stop
 ///   GET    /api/volumes/<uuid>/empty       its empty folders, looked for now    POST {paths}: move these to the Trash if still empty
+///   GET    /api/volumes/<uuid>/caches      what Final Cut and iMovie can make again, looked at now    POST {paths}: move these to the Trash
 ///   GET    /api/search/<words>             files whose path contains all words, across volumes
 ///   GET    /api/backups                    backups (primary + copies) with comparison summaries, suggestions, volumes
 ///   GET    /api/backups/<id>/compare/<copy uuid>   full comparison     POST /api/backups {name, primary, copies, replacing}
@@ -169,21 +170,21 @@ final class API {
     func read(device: String?) throws -> [String] {
         let snaps = Hardware.connected(fresh: true).filter { device == nil || $0.device == device }
         guard !snaps.isEmpty else { throw AppError(device == nil ? "No external drive is connected." : "That drive is no longer connected.") }
-        let ids = try snaps.map(recordReading)
+        let ids = try snaps.map { try recordReading($0) }
         let names = db.disks()
         git.commitData("Read " + ids.map { names[$0]?.label ?? $0 }.joined(separator: ", "))
         return ids
     }
 
     /// Records one reading of a connected disk (no commit). Returns its disk id.
-    private func recordReading(_ s: DiskSnapshot) throws -> String {
+    private func recordReading(_ s: DiskSnapshot, after: String? = nil) throws -> String {
         let known = db.match(s, disks: db.disks(), volumes: db.volumes())
         // System log window: since this connection began (at most 24 h), and not before the previous reading.
         var since = Date().addingTimeInterval(-24 * 3600)
         if let m = s.volumes.compactMap({ $0.mountedAt.flatMap(isoDate) }).min(), m > since { since = m }
         if let id = known, let last = db.readings(id).last.flatMap({ isoDate($0.readAt) }), last > since { since = last }
         let smart = Smart.tool != nil ? Smart.read(device: s.device) : nil
-        return try db.record(s, smart: smart, log: SystemLog.read(device: s.device, since: since))
+        return try db.record(s, smart: smart, log: SystemLog.read(device: s.device, since: since), after: after)
     }
 
     // MARK: Checks
@@ -206,6 +207,16 @@ final class API {
     private func finish(_ id: String, _ c: Check) {
         try? db.addCheck(id, c)
         let name = ["fsck": "Filesystem check", "speed": "Speed test", "surface": "Surface read", "checksum": "Checksums"][c.type] ?? c.type
+        // The check may have changed what a reading shows (I/O errors, log messages, SMART), so read the drive too. Not after
+        // a pause: the app may be quitting, or the drive is gone.
+        if c.status != "paused" {
+            let disks = db.disks(), vols = db.volumes()
+            if let s = Hardware.connected(fresh: true).first(where: { db.match($0, disks: disks, volumes: vols) == id }) {
+                updateJob(id) { $0.detail = "Done. Reading the drive…" }
+                do { _ = try recordReading(s, after: c.type) }
+                catch { jobsLock.lock(); lastError = "\(name) of \(disks[id]?.label ?? id) is saved, but the drive could not be read afterwards (\(error.localizedDescription)): press Read"; jobsLock.unlock() }
+            }
+        }
         git.commitData("\(name) \(db.disks()[id]?.label ?? id): \(c.summary)")
         setJob(id, nil)
     }
@@ -582,7 +593,7 @@ final class API {
             if let n = rec.damagedCount { msg += "; \(n) damaged" }
             // A drive's used and free space come from its readings: read it too, so its summary matches what was just
             // listed (Mac folders have no reading of their own).
-            if rec.status == "complete", t.device != "mac" {
+            if rec.status != "failed", t.device != "mac" {
                 if let snap = Hardware.connected(fresh: true).first(where: { $0.volumes.contains { $0.uuid == uuid } }) {
                     do { _ = try self.recordReading(snap); msg += "; read the drive" }
                     catch { problems.append("\(self.volumeLabel(uuid)) was scanned but could not be read afterwards (\(error.localizedDescription)): press Read to update its space") }
@@ -1110,6 +1121,11 @@ final class API {
         case ("POST", 3, "volumes", "empty"):
             guard let paths = body["paths"] as? [String] else { throw AppError("No folders.") }
             return try JSON.string(cleanEmptyFolders(r[1], paths))
+        case ("GET", 3, "volumes", "caches"):
+            return try JSON.string(appCaches(r[1]))
+        case ("POST", 3, "volumes", "caches"):
+            guard let paths = body["paths"] as? [String] else { throw AppError("No caches.") }
+            return try JSON.string(cleanCaches(r[1], paths))
         case ("POST", 3, "volumes", "scan"):
             try startScan(r[1]); return ok
         case ("POST", 3, "volumes", "stop"):

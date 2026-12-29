@@ -11,6 +11,7 @@ let D = null, GIT = null, CONTENT = [], FOLDERS = [], ERR = "", BUSY = "", POLL 
 let VIEW = {};
 let CHANGES = {};   // volume → changed since its last scan, or not (/api/changes)
 let EMPTY = {};     // connected volume → { at, list }: its empty folders (/api/volumes/<uuid>/empty)
+let CACHES = {};    // connected volume → { at, list }: caches in its video libraries (/api/volumes/<uuid>/caches)
 let DUP_PICKS = {};   // drive → { group id: [positions of the folders to remove its duplicates from] }
 let SUPER_FILTER = "all";
 let ARRANGE = false, MOVING = null;
@@ -170,10 +171,11 @@ function verdict(v) {
     const ck = last(checks.filter(c => c.type === "checksum" && c.volume_uuid === vol.uuid && (c.checksum?.mismatch_count || c.checksum?.unreadable_count)));
     if (ck) add("warn", `Past damage on ${vol.name}: files changed silently or unreadable (checksums, ${day(ck.finished_at)})${since}`, "D");
   }
-  const lat = v.readings.filter(x => x.io?.read_ops > 1000).map(x => msPerOp(x.io)).filter(x => x != null);
-  if (lat.length >= 4 && msPerOp(io) != null && io.read_ops > 1000) {
-    const m = median(lat.slice(0, -1));
-    if (m && msPerOp(io) > m * RULES.latencyFactor) add("warn", `Reads ${(msPerOp(io) / m).toFixed(1)}× slower than usual (${msPerOp(io).toFixed(1)} ms vs ${m.toFixed(1)} ms per read)`, "D");
+  // Readings made right after a check show the check's large or random reads, not how the drive usually answers.
+  const lat = v.readings.filter(x => !x.after && x.io?.read_ops > 1000).map(x => msPerOp(x.io)).filter(x => x != null);
+  if (lat.length >= 4) {
+    const m = median(lat.slice(0, -1)), now = last(lat);
+    if (m && now > m * RULES.latencyFactor) add("warn", `Reads ${(now / m).toFixed(1)}× slower than usual (${now.toFixed(1)} ms vs ${m.toFixed(1)} ms per read)`, "D");
   }
   const prevErr = v.readings.slice(0, -1).filter(x => (x.io?.read_errors || 0) + (x.io?.write_errors || 0) > 0).length;
   if (prevErr >= 2) add("warn", `I/O errors seen in ${prevErr} earlier readings`, "D");
@@ -292,6 +294,16 @@ const ACTIONS = {
       try { r = await api("POST", `/api/volumes/${b.uuid}/empty`, { paths: l.map(f => f.path) }); } finally { delete EMPTY[b.uuid]; }
       if (r.failed.length) throw new Error(`${num(r.moved)} moved to the Trash, ${num(r.failed.length)} could not be moved. ${r.failed.slice(0, 3).join(" · ")}`);
       if (r.kept) alert(`${num(r.moved)} moved to the Trash. ${num(r.kept)} left in place: no longer empty, or not there any more.`);
+    });
+  },
+  cleanCaches: b => {
+    const l = (CACHES[b.uuid]?.list || []).filter(c => !c.keep), size = l.reduce((n, c) => n + c.bytes, 0);
+    if (!l.length || !confirm(`Move ${bytes(size)} of video caches to the Trash?\n\nOn ${labelOf(b.uuid)}, from ${num(l.length)} folder${l.length === 1 ? "" : "s"} inside ${[...new Set(l.map(c => c.library))].join(", ")}. Only render and analysis files: originals, projects, proxies and optimized media stay. Final Cut makes these files again when it needs them, which can take a while. The space is free only after you empty the Trash.`)) return;
+    act("Moving caches to the Trash", async () => {
+      let r;
+      try { r = await api("POST", `/api/volumes/${b.uuid}/caches`, { paths: l.map(c => c.path) }); } finally { delete CACHES[b.uuid]; }
+      if (r.failed.length) throw new Error(`${bytes(r.bytes)} moved to the Trash, ${num(r.failed.length)} could not be moved. ${r.failed.slice(0, 3).join(" · ")}`);
+      alert(`${bytes(r.bytes)} moved to the Trash.${r.kept ? ` ${num(r.kept)} left in place: changed meanwhile.` : ""} Rescan the drive after emptying the Trash.`);
     });
   },
   scanStop: b => act("Stopping", () => api("POST", `/api/volumes/${b.uuid}/stop`)),
@@ -471,7 +483,7 @@ async function scansHold(uuids) {
 function header(tab) {
   const g = GIT && GIT.repo ? `${GIT.changes ? GIT.changes + " uncommitted · " : ""}${GIT.ahead ? GIT.ahead + " to push · " : ""}${GIT.behind ? GIT.behind + " to pull · " : ""}last commit ${when(GIT.last_commit)}` : "data folder is not a git repository";
   return `<div class="top"><div><h1>Backup Manager</h1>
-    <div class="sub">Read from macOS. Files are never changed; only empty folders can be cleaned, when you ask.</div></div>
+    <div class="sub">Read from macOS. Files are never changed; only empty folders and video caches can be cleaned, when you ask.</div></div>
     <div class="sync"><span>${esc(g)}${GIT?.sync_error ? `<span class="sub" style="display:block;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(GIT.sync_error)}">Automatic sync: ${esc(GIT.sync_error)}</span>` : ""}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}${GIT && GIT.repo && GIT.ahead && GIT.behind ? btn("Merge…", { act: "merge" }) + btn("Use GitHub's Data…", { act: "restore" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
     ${UPDATE?.newer ? `<div class="job" style="margin-top:12px;background:var(--okb)"><div class="hd"><span><b>Backup Manager ${esc(UPDATE.latest)} is available</b> <span class="sub">(you have ${esc(UPDATE.current)})</span>${UPDATE.notes ? `<div class="sub" style="white-space:pre-wrap">${esc(UPDATE.notes)}</div>` : ""}</span>
       ${UPDATE.download ? btn("Download & Install", { act: "installUpdate" }, "primary") : UPDATE.url ? btn("Release page", { act: "openUrl", url: UPDATE.url }) : ""}</div></div>` : ""}
@@ -532,6 +544,12 @@ const spaceCell = (r, size) => {
   const tot = Math.min(r.volumes.reduce((a, x) => a + x.total_bytes, 0), size || Infinity);
   return `${ubar(used, tot)}<span class="sub">${bytes(tot - used)} free · ${tot && used < tot && pct(used, tot) === 100 ? (Math.floor(used / tot * 1000) / 10).toFixed(1) : pct(used, tot)}% used</span>`;
 };
+/// The last reading, with the space as it is now when the drive is connected (e.g. after emptying the Trash).
+function withSpaceNow(v) {
+  const r = last(v.readings), now = D.connected.find(c => c.disk_id === v.disk.id)?.snapshot.volumes;
+  if (!r || !now) return r;
+  return { ...r, volumes: r.volumes.map(x => { const n = now.find(y => y.uuid === x.uuid); return n ? { ...x, total_bytes: n.total_bytes, used_bytes: n.used_bytes, free_bytes: n.free_bytes } : x; }) };
+}
 const serialText = d => d.serial || (d.enclosure?.serial_text ? d.enclosure.serial_text : d.enclosure?.serial) || "not reported";
 const encName = e => e ? [e.vendor, e.product].filter(Boolean).join(" ") : "";
 
@@ -547,7 +565,7 @@ function overview() {
       <div class="btns">${btn("Read", { act: "read", device: s.device }, "primary")}${rec ? `<a href="#/health/${encodeURIComponent(rec.disk.id)}">Health</a>` : ""}</div></div>`;
   }).join("");
   const rows = D.disks.map(v => {
-    const d = v.disk, r = last(v.readings), vd = verdict(v), top = vd.reasons.find(x => x.level !== "info");
+    const d = v.disk, r = withSpaceNow(v), vd = verdict(v), top = vd.reasons.find(x => x.level !== "info");
     return `<tr class="link" data-href="#/disk/${encodeURIComponent(d.id)}">
       <td><b>${esc(d.label)}</b>${v.connected_as ? ` ${pill("ok", "connected")}` : ""}<div class="sub">${esc(d.location || "")}</div></td>
       <td>${esc(d.model || encName(d.enclosure) || "–")}<div class="sub mono">${esc(serialText(d))}</div></td>
@@ -579,7 +597,7 @@ function media(v) {
   if (k !== "–") return { kind: k, how: "reported" };
   const test = last(v.checks.filter(c => c.type === "speed" && c.status === "ok"));
   if (test) return test.speed.random_ms_avg >= 2 ? { kind: "HDD", how: "speed test" } : test.speed.random_ms_avg < 1 ? { kind: "SSD", how: "speed test" } : { kind: "–" };
-  const io = last(v.readings)?.io, ms = io && io.read_ops > 1000 ? msPerOp(io) : null;
+  const io = last(v.readings.filter(x => !x.after))?.io, ms = io && io.read_ops > 1000 ? msPerOp(io) : null;
   if (ms != null) return ms >= 2 ? { kind: "HDD", how: "read timing" } : ms < 0.5 ? { kind: "SSD", how: "read timing" } : { kind: "–" };
   return { kind: "–" };
 }
@@ -650,7 +668,7 @@ function speedCell(v) {
 }
 
 function detail(v) {
-  const d = v.disk, r = last(v.readings), id = d.id;
+  const d = v.disk, r = withSpaceNow(v), id = d.id;
   const e = d.enclosure;
   const vols = v.volumes.map(x => {
     const rv = r?.volumes.find(y => y.uuid === x.uuid);
@@ -980,15 +998,29 @@ const sinceScan = (c, here) => `${changePill(Object.keys(CHANGES).find(u => CHAN
 function emptyIn(uuid, path) {
   return (EMPTY[uuid]?.list || []).filter(f => !path || f.path.startsWith(path + "/"));
 }
-function lookForEmpty(uuid) {
-  const e = EMPTY[uuid] ||= { at: 0, list: [] };
+const lookForEmpty = uuid => lookFor(EMPTY, "empty", uuid), lookForCaches = uuid => lookFor(CACHES, "caches", uuid);
+function lookFor(store, what, uuid) {
+  const e = store[uuid] ||= { at: 0, list: [] };
   if (Date.now() - e.at < 15000) return;
   e.at = Infinity;
-  api("GET", `/api/volumes/${uuid}/empty`).catch(() => []).then(l => {
+  api("GET", `/api/volumes/${uuid}/${what}`).catch(() => []).then(l => {
     e.at = Date.now();
-    if (EMPTY[uuid] !== e || JSON.stringify(l) === JSON.stringify(e.list)) return;
+    if (store[uuid] !== e || JSON.stringify(l) === JSON.stringify(e.list)) return;
     e.list = l; if (!window.pageEditing()) render();
   });
+}
+/// What Final Cut and iMovie can make again; what they may not be able to is listed with the reason, and stays.
+function cachesCard(c) {
+  const uuid = c.volume.uuid;
+  if (!c.mount || scanJob(uuid)) return "";
+  lookForCaches(uuid);
+  const all = CACHES[uuid].list, can = all.filter(x => !x.keep), kept = all.filter(x => x.keep), sum = l => bytes(l.reduce((n, x) => n + x.bytes, 0));
+  if (!all.length) return "";
+  const table = l => `<table>${l.map(x => `<tr><td>${esc(x.library)} / <b>${esc(x.event)}</b> / ${esc(x.kind)}${x.keep ? `<div class="sub">${esc(x.keep)}</div>` : ""}</td><td class="r num">${num(x.files)} files</td><td class="r num">${bytes(x.bytes)}</td></tr>`).join("")}</table>`;
+  const list = (k, t, l) => l.length ? `<details data-k="${k}:${esc(uuid)}" ${OPEN_LISTS.has(k + ":" + uuid) ? "open" : ""}><summary>${t}</summary>${table(l)}</details>` : "";
+  return `<div class="card" style="margin:12px 0"><div class="hd"><span><b>${can.length ? sum(can) + " of video caches" : "Video caches"}</b> <span class="sub">Final Cut makes them again${kept.length ? ` · ${sum(kept)} more kept: proxies, or originals missing` : ""}</span></span>
+    ${can.length ? btn("Remove caches…", { act: "cleanCaches", uuid }) : ""}</div>
+    ${list("caches", "What can go", can)}${list("cacheskept", "What is kept, and why", kept)}</div>`;
 }
 function emptyCard(c, path) {
   const uuid = c.volume.uuid;
@@ -1041,7 +1073,7 @@ function volumePage(c, path) {
     <div class="hd"><h2 style="margin:6px 0">${esc(volName(c))}</h2>
       <div class="btns">${job ? btn(job.measuring != null ? "Skip measuring" : "Stop scan", { act: "scanStop", uuid }) : c.mount ? btn("Rescan", { act: "scan", uuid }) : `<span class="sub">connect to rescan</span>`}</div></div>
     ${job ? `<div class="job">${jobBlock(job, null, true)}</div>` : ""}
-    ${!s ? `<div class="card empty">Not scanned yet.</div>` : `${top}<h2>Folders</h2><div class="crumbs">${crumbs}</div>${emptyCard(c, path)}${loadingOr(v, folder)}
+    ${!s ? `<div class="card empty">Not scanned yet.</div>` : `${top}<h2>Folders</h2><div class="crumbs">${crumbs}</div>${path ? "" : cachesCard(c)}${emptyCard(c, path)}${loadingOr(v, folder)}
       ${!path ? `<details style="margin-top:14px"><summary>Largest files</summary>${loadingOr(fetchView("largest:" + uuid, `/api/volumes/${uuid}/largest`), l =>
         `<div class="tw"><table>${l.map(f => `<tr><td>${esc(f.path)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td></tr>`).join("")}</table></div>`)}</details>` : ""}`}`;
 }
@@ -1480,11 +1512,11 @@ function helpPage() {
   return `<h2>Help</h2>
     <p class="sub">Backup Manager ${esc(info.version || "")} · data folder ${code(info.data_folder || "")} (branch ${code(info.branch || "")}) · ${esc(info.machine || "")} · ${esc(info.user || "")}</p>
     ${sec("overview", "What the app does", `<p>Backup Manager keeps a record of your backup drives: what they are, how healthy they are, what is on them,
-      and whether every file has a copy. It only <b>reads</b> drives, except for moving empty folders to the Trash when you ask; copying, deleting and repairing are up to you.</p>${ul([
+      and whether every file has a copy. It only <b>reads</b> drives, except for moving empty folders and video caches to the Trash when you ask; copying, deleting and repairing are up to you.</p>${ul([
       "<b>Drives</b>: hardware of every drive read; label, location, purchase date, notes; format advice; speed; backup role per volume.",
       "<b>Health</b>: a verdict per drive (Healthy / Watch / At risk) and the checks you start: filesystem check, speed test, surface read.",
       "<b>Backups</b>: a primary volume and its copies, compared file by file.",
-      "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan. On a connected drive with empty folders, <b>Clean empty folders…</b> moves them to the Trash.",
+      "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan. On a connected drive with empty folders, <b>Clean empty folders…</b> moves them to the Trash; <b>Remove caches…</b> does the same for what Final Cut and iMovie can make again.",
       "<b>Changed since the scan?</b> When a drive is connected, the app checks if its files changed after the last scan, and says so wherever a scan is used.",
       "<b>Mac folders</b>: folders on a Mac that need backing up, and which of their files have no copy on a drive yet.",
       "<b>Copies</b>: files with one copy, two, or more than two; for more than two, FreeFileSync jobs to delete the extra copies (from a Mac, from a drive outside the backup, or from one of two backups).",
@@ -1526,7 +1558,7 @@ function helpPage() {
     ${sec("privacy", "Privacy", ul([
       "Your data is synced only to your own data repository on GitHub: keep it <b>private</b>, so that only accounts you allow can see it. The app's code and releases are in a separate <b>public</b> repository, which holds none of your data.",
       "The data contains drive details, file and folder <b>names</b>, sizes and dates, and the paths of Mac folders, never file contents.",
-      "Drives are only read. The one exception is <b>Clean empty folders…</b> (Volume content), which moves empty folders to the drive's Trash after you confirm."]))}
+      "Drives are only read. The exceptions are <b>Clean empty folders…</b> and <b>Remove caches…</b> (Volume content), which move those to the drive's Trash after you confirm."]))}
     ${sec("updates", "Updates", ul([
       "At launch the app checks GitHub for a newer release and shows a banner with <b>Download & Install</b>: it replaces the app in Applications (for every account on this Mac) and restarts; or use <b>Help → Check for Updates…</b>. The data repository is a setting: <b>Backup Manager → Data Repository…</b>.",
       "If the banner shows <b>Release page</b> instead, it opens in your browser (no sign-in needed): download the zip, unzip it and replace the app in Applications. After any update, check Full Disk Access again.",
@@ -1545,6 +1577,7 @@ function helpPage() {
       "<b>Changed since the scan</b>: macOS keeps a log of changes on each drive, also when another Mac makes them. The app reads what came after the scan and looks only at those folders. It says <b>can't tell</b> when the log was reset or no longer goes back to the scan, or the space used differs by more than 1 GB. Changes made by Windows or Linux may be missed; what apps change inside libraries, apart from the originals, is not looked at. Mac folders are not checked. A <b>Read</b> does not count as a scan.",
       "<b>Duplicates tab</b>: only files that are more than once on the same physical drive, by the same rule (name, name of the folder they are in, size, date). Volumes on one drive count together. You choose the folders to remove them from, in as many groups as you want, and one job does them all; it lists only files whose other copy is still on the drive when it is written, and sends them to the Trash. Files inside libraries are never listed.",
       "<b>Empty folders</b> (Volume content): folders with nothing inside but other empty folders and leftover system files (.DS_Store, ._ files, .localized, Thumbs.db, desktop.ini, .picasa.ini). Any other hidden file counts as content. Hidden folders, libraries and packages are left alone. Open a folder to clean only what is inside it.",
+      "<b>Video caches</b> (Volume content): the render and analysis files in Final Cut and iMovie libraries. They can go only when the event's originals are there; the others are listed with the reason. <b>Proxies and optimized media are never removed</b>: one can be the only copy left of a video. After a scan of the drive.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
       "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed, and the rest is counted after the scan is saved, so an incomplete library on a copy is reported (previews, renders and caches the apps make again do not count); hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;
