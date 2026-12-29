@@ -28,6 +28,7 @@ import AppKit
 ///   GET    /api/super/folder/<path…>       all scanned volumes merged by path: one folder {copies: all|1|2|3+}
 ///   GET    /api/super/search               {q, copies}: files whose path contains every word
 ///   GET    /api/copies                     {copies: 1|2|3+} files by number of copies; for 3+ what can be deleted
+///   GET    /api/duplicates                 {drive?} files more than once on the same physical drive: all drives, or one with its files
 ///   POST   /api/copies/job                 {list, reveal} write a FreeFileSync job deleting one target's files, open it
 ///   POST   /api/folders/<id>/job           {elsewhere, reveal} FreeFileSync job copying a Mac folder's missing files
 ///   GET    /api/layout                     the Super drive's rules, moved folders and your own folders
@@ -1115,6 +1116,8 @@ final class API {
             return ok
         case ("GET", 1, "copies", _):
             return try JSON.string(copiesView(body["copies"] as? String ?? "1"))
+        case ("GET", 1, "duplicates", _):
+            return try JSON.string(duplicatesView(body["drive"] as? String))
         case ("POST", 2, "copies", _) where r[1] == "job":
             return try JSON.string(["file": try openDeleteJob(body["list"] as? String ?? "", reveal: body["reveal"] as? Bool ?? false)])
         case ("GET", 1, "backups", _):

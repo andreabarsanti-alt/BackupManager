@@ -8,7 +8,7 @@ Living document, last updated 28 December 2026.
 3. [Architecture](#3-architecture): repositories, shared data folder, sync and merge
 4. [Data files](#4-data-files)
 5. [Health](#5-health): checks, checksums, verdict
-6. [Copies and backups](#6-copies-and-backups): what counts as a copy, Backups, Mac folders, Super drive, Copies, FreeFileSync jobs
+6. [Copies and backups](#6-copies-and-backups): what counts as a copy, Backups, Mac folders, Super drive, Copies, Duplicates, FreeFileSync jobs
 7. [Working with other apps](#7-working-with-other-apps)
 
 ## 1. Purpose
@@ -315,6 +315,13 @@ it. What can go:
 - With a complete backup: copies in Mac folders (*mac*) and copies on drives outside every complete backup (*extra*).
 - With two or more complete backups: the copies of the one the user chooses (*backup*, one job per volume of that backup).
 - With none, nothing is suggested.
+
+### Duplicates tab
+
+`Duplicates.swift`. Files that are more than once on the same **physical drive**: the active volumes of a drive are taken together,
+and so are a Mac's scanned folders (a listed folder inside another counts its files once). The same file on two drives is a copy,
+never a duplicate. Same rule as copies (`SuperTree.copyKey`), on the real paths. Per drive: the files, their extra copies beyond
+the first, the sets of folders holding the same files, and the largest 1,000 files. It only reports: there is no delete job.
 
 ### FreeFileSync jobs
 

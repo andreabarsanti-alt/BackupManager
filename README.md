@@ -31,6 +31,8 @@ How it works inside (data files, rules, decisions): [docs/DESIGN.md](docs/DESIGN
   are untouched).
 - **Copies**: files with one copy, two, or more than two. For the last, FreeFileSync jobs that send the extra copies to
   the Trash: from a Mac or a drive outside a complete backup, or from one of two complete backups (you choose which).
+- **Duplicates**: files that are more than once on the same physical drive (its volumes together), and the folders holding
+  them. The same file on another drive is a copy, not a duplicate.
 
 FreeFileSync jobs do nothing until you review them and press Synchronize.
 

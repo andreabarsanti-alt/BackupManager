@@ -393,7 +393,7 @@ function header(tab) {
     <div class="sync"><span>${esc(g)}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}${GIT && GIT.repo && GIT.ahead && GIT.behind ? btn("Merge…", { act: "merge" }) + btn("Use GitHub's Data…", { act: "restore" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
     ${UPDATE?.newer ? `<div class="job" style="margin-top:12px;background:var(--okb)"><div class="hd"><span><b>Backup Manager ${esc(UPDATE.latest)} is available</b> <span class="sub">(you have ${esc(UPDATE.current)})</span>${UPDATE.notes ? `<div class="sub" style="white-space:pre-wrap">${esc(UPDATE.notes)}</div>` : ""}</span>
       ${UPDATE.download ? btn("Download & Install", { act: "installUpdate" }, "primary") : UPDATE.url ? btn("Release page", { act: "openUrl", url: UPDATE.url }) : ""}</div></div>` : ""}
-    <nav class="tabs"><a href="#/" class="${tab === "drives" ? "on" : ""}">Drives</a><a href="#/health" class="${tab === "health" ? "on" : ""}">Health</a><a href="#/backups" class="${tab === "backups" ? "on" : ""}">Backups</a><a href="#/content" class="${tab === "content" ? "on" : ""}">Volume content</a><a href="#/folders" class="${tab === "folders" ? "on" : ""}">Mac folders</a><a href="#/super" class="${tab === "super" ? "on" : ""}">Super drive</a><a href="#/copies" class="${tab === "copies" ? "on" : ""}">Copies</a></nav>
+    <nav class="tabs"><a href="#/" class="${tab === "drives" ? "on" : ""}">Drives</a><a href="#/health" class="${tab === "health" ? "on" : ""}">Health</a><a href="#/backups" class="${tab === "backups" ? "on" : ""}">Backups</a><a href="#/content" class="${tab === "content" ? "on" : ""}">Volume content</a><a href="#/folders" class="${tab === "folders" ? "on" : ""}">Mac folders</a><a href="#/super" class="${tab === "super" ? "on" : ""}">Super drive</a><a href="#/copies" class="${tab === "copies" ? "on" : ""}">Copies</a><a href="#/duplicates" class="${tab === "duplicates" ? "on" : ""}">Duplicates</a></nav>
     ${ERR ? `<div class="msg">${esc(ERR)}</div>` : ""}
     ${D?.read_only ? `<div class="msg">This account cannot write to the data folder ${esc(D.read_only)}: nothing you do here will be saved. See <a href="#/help/accounts">Help: other accounts</a>.</div>` : ""}
     ${D?.not_responding?.length ? `<div class="msg">macOS is not answering about ${D.not_responding.map(m => esc(m.replace("/Volumes/", ""))).join(", ")}: the drive probably dropped off.
@@ -430,6 +430,7 @@ function renderPage() {
   if (h.startsWith("#/folders")) { el.innerHTML = header("folders") + foldersPage(h); return; }
   if (h.startsWith("#/super")) { el.innerHTML = header("super") + superPage(h) + pendingBar(); return; }
   if (h.startsWith("#/copies")) { el.innerHTML = header("copies") + copiesPage(h); return; }
+  if (h.startsWith("#/duplicates")) { el.innerHTML = header("duplicates") + duplicatesPage(h); return; }
   if (tab === "content") { el.innerHTML = header(tab) + contentPage(h); return; }
   if (!D) { el.innerHTML = header(tab) + (ERR ? "" : `<p class="sub">Loading…</p>`); return; }
   const find = re => { const m = h.match(re); return m && D.disks.find(x => x.disk.id === decodeURIComponent(m[1])); };
@@ -1300,6 +1301,28 @@ function copiesPage(h) {
   }
 }
 
+// ---------- duplicates ----------
+function duplicatesPage(h) {
+  const id = h.split("/")[2] ? decodeURIComponent(h.split("/")[2]) : "";
+  const places = list => list.map(p => `<div>${esc(p || "(top of the drive)")}</div>`).join("");
+  if (!id) return loadingOr(fetchView("duplicates", "/api/duplicates"), v => `
+    <p class="sub">Files that are more than once on the <b>same physical drive</b> (all its volumes together; a Mac counts as one drive). The same file on another drive is a copy, not a duplicate.
+      Same file = same name, in a folder with the same name, same size and date. From the last scans.</p>
+    <div class="tw"><table><tr><th>Drive</th><th class="r">Files duplicated</th><th class="r">Extra copies</th><th class="r">Space they take</th></tr>${v.drives.map(d => d.files
+      ? `<tr class="link" data-href="#/duplicates/${encodeURIComponent(d.id)}"><td><b>${esc(d.label)}</b></td><td class="r num">${num(d.files)}</td><td class="r num">${num(d.extra.files)}</td><td class="r num">${bytes(d.extra.bytes)}</td></tr>`
+      : `<tr><td>${esc(d.label)}</td><td class="r sub">none</td><td></td><td></td></tr>`).join("")}</table></div>`);
+  return `<p class="sub"><a href="#/duplicates">← Duplicates</a></p>${loadingOr(fetchView("duplicates:" + id, "/api/duplicates", { drive: id }), v => `
+    <h2 style="margin:6px 0">${esc(v.drive.label)}</h2>
+    ${!v.drive.files ? `<p class="sub">No file is on this drive more than once.</p>` : `
+    <p><b>${num(v.drive.files)} file${v.drive.files === 1 ? "" : "s"}</b> on this drive more than once. The extra copies: ${tallyTxt(v.drive.extra)}.</p>
+    <h2>Folders with the same files${v.groups_total > v.groups.length ? ` <span class="sub" style="font-weight:400">· first ${num(v.groups.length)} of ${num(v.groups_total)}</span>` : ""}</h2>
+    <div class="tw"><table><tr><th>Folders</th><th class="r">Files duplicated</th><th class="r">Space of the extra copies</th></tr>${v.groups.map(g =>
+      `<tr><td>${places(g.folders)}</td><td class="r num">${num(g.files)}</td><td class="r num">${bytes(g.extra.bytes)}</td></tr>`).join("")}</table></div>
+    ${fold("dup:" + id + ":files", `Files${v.drive.files > v.list.length ? ` <span class="sub" style="font-weight:400">· largest ${num(v.list.length)} of ${num(v.drive.files)}</span>` : ""}`,
+      `<div class="tw"><table><tr><th>File</th><th class="r">Size</th><th>Date</th><th>Where</th></tr>${v.list.map(f =>
+        `<tr><td>${esc(f.name)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td><td class="sub">${places(f.places)}</td></tr>`).join("")}</table></div>`)}`}`)}`;
+}
+
 // ---------- help ----------
 function helpPage() {
   const info = fetchView("info", "/api/info") || {};
@@ -1319,6 +1342,7 @@ function helpPage() {
       "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan.",
       "<b>Mac folders</b>: folders on a Mac that need backing up, and which of their files have no copy on a drive yet.",
       "<b>Copies</b>: files with one copy, two, or more than two; for more than two, FreeFileSync jobs to delete the extra copies (from a Mac, from a drive outside the backup, or from one of two backups).",
+      "<b>Duplicates</b>: files that are more than once on the same physical drive, and the folders holding them.",
       "<b>Super drive</b>: everything together, sorted by type (audio, books, photos, videos…), with the number of copies of each file."])}`)}
     ${sec("accounts", "Other accounts on this Mac", `<p>The app in <b>Applications</b> serves every account, and all accounts can use <b>one data folder</b>:
       ${code("/Users/Shared/BackupManagerData")}. What one account does, the other sees (press ⌘R to refresh).</p>${ol([
@@ -1372,6 +1396,7 @@ function helpPage() {
       "<b>Mac folders</b>: a file is backed up when a drive has it by the same rule; the folder's own name counts as the parent of its top-level files (a folder “Trip” matches PHOTOS/Trip on a drive). The same name, size and date in a folder with another name is shown as <b>in a different folder</b>, not as backed up; a renamed file is never a copy.",
       "<b>Backups</b>: a copy is compared path by path with its primary: identical, missing, different (size or date), moved (same name, size and date elsewhere), only on the copy.",
       "<b>Copies tab</b>: each file counted once. A backup is <b>complete</b> for a file when its primary and copy both hold it. With one, the file's copies on a Mac or on drives outside it can go; with two, you choose the backup to remove it from. Jobs list each file by name (never a whole folder), skip files inside libraries, and send them to the Trash.",
+      "<b>Duplicates tab</b>: only files that are more than once on the same physical drive, by the same rule (name, name of the folder they are in, size, date). Volumes on one drive count together. It only shows them.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
       "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed, and the rest is counted after the scan is saved, so an incomplete library on a copy is reported (previews, renders and caches the apps make again do not count); hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;
