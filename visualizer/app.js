@@ -161,9 +161,11 @@ function verdict(v) {
 
   // D. history
   // Damage found in the past keeps the drive at Watch for good, even after a repair or a reformat.
-  for (const vol of v.volumes) {
+  // The checks of a volume removed from the record are still there, and count the same.
+  const removed = [...new Map(checks.filter(c => c.volume_uuid && !v.volumes.some(x => x.uuid === c.volume_uuid)).map(c => [c.volume_uuid, { uuid: c.volume_uuid, name: c.volume_name || "a removed volume", obsolete: true, removed: true }])).values()];
+  for (const vol of v.volumes.concat(removed)) {
     const all = checks.filter(c => c.type === "fsck" && c.volume_uuid === vol.uuid), bad = last(all.filter(c => c.status === "problems"));
-    const since = vol.obsolete ? "; that volume is now obsolete" : "";
+    const since = vol.removed ? "; that volume no longer exists" : vol.obsolete ? "; that volume is now obsolete" : "";
     if (bad && (vol.obsolete || last(all) !== bad)) add("warn", `Past filesystem damage on ${vol.name} (${day(bad.finished_at)})${since}: keep watching this drive`, "D");
     if (!vol.obsolete) continue;
     const n = CONTENT.find(c => c.volume.uuid === vol.uuid)?.damaged_count;
@@ -286,6 +288,11 @@ const ACTIONS = {
   obsolete: b => {
     if (b.on && !confirm(`Mark the volume ${b.label} obsolete?\n\nUse this when it no longer exists because the drive was reformatted. Its files stop counting as copies and it leaves its backup (the drive's new volume takes its place). Its checks and scans stay as history, and past damage keeps the drive at Watch. You can undo this; the backup role is then set by hand.`)) return;
     act("Saving", () => api("POST", `/api/volumes/${b.uuid}/obsolete`, { obsolete: !!b.on }));
+  },
+  volumeRemove: b => {
+    const n = CONTENT.find(c => c.volume.uuid === b.uuid)?.damaged_count;
+    if (!confirm(`Remove ${b.label} for good?\n\nThe app forgets this obsolete volume: its file list, scans and checksums. No file on any drive is touched. The drive's own checks stay, so damage they found still keeps the drive at Watch.${n ? ` Only the note about ${num(n)} file${n > 1 ? "s" : ""} its last scan could not read goes too.` : ""} You cannot undo this in the app (the old data stays in the git history).`)) return;
+    act("Removing", () => api("DELETE", `/api/volumes/${b.uuid}`));
   },
   scan: b => act("Starting scan", () => api("POST", `/api/volumes/${b.uuid}/scan`)),
   cleanEmpty: b => {
@@ -673,17 +680,18 @@ function speedCell(v) {
 function detail(v) {
   const d = v.disk, r = withSpaceNow(v), id = d.id;
   const e = d.enclosure;
-  const vols = v.volumes.map(x => {
+  const volRows = list => list.map(x => {
     const rv = r?.volumes.find(y => y.uuid === x.uuid);
     const gone = r && !rv && !x.obsolete;
     return `<tr><td><b>${esc(x.name)}</b>${x.obsolete ? ` ${pill("", "obsolete")}` : ""}<div class="sub mono">${esc(x.uuid)}</div>
-        ${gone ? btn("Mark obsolete", { act: "obsolete", uuid: x.uuid, label: x.name, on: "1" }) : x.obsolete ? `<div class="sub">since ${day(x.obsolete)}</div>${btn("Undo", { act: "obsolete", uuid: x.uuid })}` : ""}</td>
+        ${gone ? btn("Mark obsolete", { act: "obsolete", uuid: x.uuid, label: x.name, on: "1" }) : x.obsolete ? `<div class="sub">since ${day(x.obsolete)}</div><div class="btns">${btn("Not obsolete", { act: "obsolete", uuid: x.uuid })}${btn("Remove for good…", { act: "volumeRemove", uuid: x.uuid, label: x.name })}</div>` : ""}</td>
       <td>${esc(fsShort(x.filesystem))}${x.case_sensitive ? " · case-sensitive" : ""}${x.encrypted ? " · encrypted" : ""}${(a => a.level ? `<div class="${a.level === "warn" ? "warnt" : "sub"}" style="font-size:12px">${esc(a.text)}</div>` : "")(formatAdvice(x.filesystem, media(v).kind))}</td>
       <td class="r num">${bytes(x.size_bytes)}</td>
       <td class="num" style="min-width:140px">${rv ? `${ubar(rv.used_bytes, rv.total_bytes)}<span class="sub">${bytes(rv.used_bytes)} used · ${bytes(rv.free_bytes)} free</span>` : "<span class='sub'>not in last read</span>"}${x.obsolete ? "" : spaceNoteLines(x.uuid)}</td>
       <td>${x.obsolete ? `<span class="sub">–</span>` : roleSelect(x.uuid)}</td>
       <td class="sub">${day(x.first_seen)}</td></tr>`;
   }).join("");
+  const vols = volRows(live(v)), oldVols = v.volumes.filter(x => x.obsolete);
   const hidden = d.identity_source ? "" : "not reported: the USB enclosure answers instead of the disk";
   return `<p class="sub"><a href="#/">← All drives</a></p>
     <div class="hd"><h2 style="margin:6px 0">${esc(d.label)}</h2><a href="#/health/${encodeURIComponent(id)}">${verdictPill(verdict(v))}</a></div>
@@ -718,6 +726,7 @@ function detail(v) {
     </div>
     <h2>Volumes</h2>
     <div class="tw"><table><tr><th>Volume</th><th>Filesystem</th><th class="r">Size</th><th>Space (last read)</th><th>Backup role</th><th>First seen</th></tr>${vols}</table></div>
+    ${oldVols.length ? `<details data-k="obsolete:${esc(id)}" ${OPEN_LISTS.has("obsolete:" + id) ? "open" : ""} style="margin:10px 0"><summary>${num(oldVols.length)} obsolete volume${oldVols.length === 1 ? "" : "s"} hidden</summary><div class="tw"><table>${volRows(oldVols)}</table></div></details>` : ""}
     <h2>Readings <span class="sub">${v.readings.length}</span></h2>
     <div class="tw"><table><tr><th>Read at</th><th class="r">Used</th><th>Connection</th><th>Device</th></tr>${v.readings.slice().reverse().map(x =>
       `<tr><td>${when(x.read_at)}</td><td class="r num">${bytes(x.volumes.reduce((a, y) => a + y.used_bytes, 0))}</td><td class="sub">${esc(x.connection?.summary || x.bus_protocol || "–")}</td><td class="sub mono">${esc(x.device)}</td></tr>`).join("")}</table></div>
@@ -983,10 +992,15 @@ function contentList() {
   }).join("");
   const rest = CONTENT.filter(c => !placed.has(c.volume.uuid) && !c.volume.obsolete), old = CONTENT.filter(c => c.volume.obsolete);
   if (rest.length) rows += (placed.size ? head("Not in a backup") : "") + rest.map(c => row(c, "")).join("");
-  if (old.length) rows += head("Obsolete", "no longer exist; kept as history, not counted as copies") + old.map(c => row(c, "")).join("");
+  // Obsolete volumes are out of the way: closed below the list.
+  const oldRow = c => { const uuid = c.volume.uuid, s = c.last_scan;
+    return `<tr><td>${s ? `<a href="#/content/${uuid}">${esc(volName(c))}</a>` : esc(volName(c))}<div class="sub">obsolete since ${day(c.volume.obsolete)}</div></td><td class="r num">${s ? num(s.files) + " files" : "never scanned"}</td>
+      <td class="r"><div class="btns" style="justify-content:flex-end;margin:0">${btn("Not obsolete", { act: "obsolete", uuid })}${btn("Remove for good…", { act: "volumeRemove", uuid, label: volName(c) })}</div></td></tr>`; };
   return `${searchBox()}
     <div class="tw">${CONTENT.length ? `<table><tr><th>Drive / volume</th><th class="r">Files</th><th class="r">Size</th><th>Types</th><th>Last scan</th><th></th></tr>${rows}</table>`
       : `<div class="empty">No volumes recorded yet: read a drive first.</div>`}</div>${legend()}
+    ${old.length ? `<details data-k="obsolete" ${OPEN_LISTS.has("obsolete") ? "open" : ""} style="margin:12px 0"><summary>${num(old.length)} obsolete volume${old.length === 1 ? "" : "s"} hidden</summary>
+      <p class="sub">They no longer exist, and their files do not count as copies.</p><div class="tw"><table>${old.map(oldRow).join("")}</table></div></details>` : ""}
     <p class="sub">A scan lists every file with size and date (files are not opened). Inside application libraries
     (Photos, Aperture, Lightroom, Final Cut, iMovie) only the originals are listed; thumbnails, previews and caches are counted, not walked.
     Hidden files are listed too; macOS system files and FreeFileSync's own are only counted. Each scan is committed, so git keeps what changed.</p>`;

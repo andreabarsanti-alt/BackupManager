@@ -124,6 +124,19 @@ final class Database {
         try save(vols, volumesFile)
     }
 
+    /// Remove an obsolete volume from the record for good: its entry, file list, scans and checksums. The drive's readings and
+    /// checks stay: damage found on the volume still says something about the drive. Git history keeps the rest.
+    func removeVolume(_ uuid: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        var vols = volumes()
+        guard let v = vols[uuid] else { throw AppError("Unknown volume.") }
+        guard v.obsolete != nil else { throw AppError("\(v.name) is not marked obsolete: only obsolete volumes can be removed.") }
+        guard !backups().values.contains(where: { $0.primary == uuid || $0.copies.contains(uuid) }) else { throw AppError("\(v.name) is part of a backup: change its backup role first.") }
+        vols[uuid] = nil
+        try save(vols, volumesFile)
+        forgetContent(uuid); forgetChecksums(uuid)
+    }
+
     func readings(_ id: String) -> [Reading] { lines(readingsFile(id)) }
     func checks(_ id: String) -> [Check] { lines(checksFile(id)) }
 

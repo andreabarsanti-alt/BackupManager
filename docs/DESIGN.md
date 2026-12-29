@@ -265,7 +265,9 @@ After a reformat the drive has a new volume, and the old one stays on record. **
 for a volume missing from the last reading) says it no longer exists: `obsolete` = when. Its checks and scans stay as history, but its
 files no longer count as copies (Copies, Super drive, Mac folders, Search), and damage found on it means Watch instead of At risk. A copy
 leaves its backup, and the drive's only other volume outside a backup takes its place; a primary must change role first. Undo clears
-the mark, and so does a new reading that finds the volume.
+the mark (**Not obsolete**), and so does a new reading that finds the volume. Obsolete volumes are hidden: closed below the list in Volume content and on the
+drive page. **Remove for good** there deletes the volume's entry, file list, scans and checksums; the drive's readings and checks stay, so
+filesystem or checksum damage found on it still counts for the drive. Git history keeps the rest.
 
 ### Changed since the scan
 

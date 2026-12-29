@@ -17,6 +17,7 @@ import AppKit
 ///   GET    /api/volumes/<uuid>/largest     the 100 largest files     GET /api/volumes/<uuid>/scans  scan history
 ///   POST   /api/volumes/<uuid>/role        {role: none | primary | copy, backup}
 ///   POST   /api/volumes/<uuid>/obsolete    {obsolete: true | false}  the volume no longer exists (reformatted or replaced)
+///   DELETE /api/volumes/<uuid>             remove an obsolete volume from the record for good (the drive's checks stay)
 ///   POST   /api/volumes/<uuid>/checksum    {action: start | resume | pause}  SHA-256 of every file of the last scan
 ///   POST   /api/volumes/<uuid>/scan        list every file (read-only)    POST /api/volumes/<uuid>/stop
 ///   GET    /api/volumes/<uuid>/empty       its empty folders, looked for now    POST {paths}: move these to the Trash if still empty
@@ -1113,6 +1114,14 @@ final class API {
             if on && busy { throw AppError("A check or scan of this volume is running.") }
             try db.setObsolete(r[1], on)
             git.commitData("\(volumeLabel(r[1])): \(on ? "marked obsolete" : "no longer marked obsolete")")
+            return ok
+        case ("DELETE", 2, "volumes", _):
+            jobsLock.lock(); let running = jobs.values.contains { $0.volumeUuid == r[1] }; jobsLock.unlock()
+            if running { throw AppError("A check or scan of this volume is running.") }
+            let name = volumeLabel(r[1])
+            try db.removeVolume(r[1])
+            try? FileManager.default.removeItem(atPath: checksumPath(r[1]))
+            git.commitData("Remove \(name) from the record")
             return ok
         case ("POST", 3, "volumes", "checksum"):
             try checksum(r[1], action: body["action"] as? String ?? "start"); return ok
