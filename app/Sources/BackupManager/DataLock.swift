@@ -12,18 +12,19 @@ final class DataLock: @unchecked Sendable {
     private nonisolated(unsafe) static var all: [String: DataLock] = [:]
     private static let allLock = NSLock()
     /// The lock of a data folder (the same object for everyone in this process).
-    static func of(_ root: URL) -> DataLock {
+    /// `name`: another lock of the same folder (one sync at a time).
+    static func of(_ root: URL, _ name: String = "backupmanager") -> DataLock {
         allLock.lock(); defer { allLock.unlock() }
         let key = root.standardizedFileURL.path
-        if let l = all[key] { return l }
-        let l = DataLock(path: key); all[key] = l; return l
+        if let l = all[key + "\t" + name] { return l }
+        let l = DataLock(path: key, name); all[key + "\t" + name] = l; return l
     }
 
-    private init(path: String) {
+    private init(path: String, _ name: String) {
         // Inside .git, so that it is never part of the data.
         var isDir: ObjCBool = false
         let inGit = FileManager.default.fileExists(atPath: path + "/.git", isDirectory: &isDir) && isDir.boolValue
-        self.path = path + (inGit ? "/.git/backupmanager.lock" : "/.backupmanager.lock")
+        self.path = path + (inGit ? "/.git/\(name).lock" : "/.\(name).lock")
     }
 
     func lock() {

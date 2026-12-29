@@ -200,9 +200,12 @@ extension Git {
     /// with git; the report names the ref.
     func restoreFromRemote() throws -> String {
         guard isRepo else { throw AppError("The data folder is not a git repository.") }
+        let one = DataLock.of(root, "backupmanager-sync"); one.lock(); defer { one.unlock() }
         let l = DataLock.of(root); l.lock(); defer { l.unlock() }
+        recover()
         commitData("Update drive data")          // so uncommitted changes are in the backup too
         _ = try run("fetch", "-q")
+        try checkFormat()
         let ahead = Int((try run("rev-list", "--count", "@{u}..HEAD")).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         var kept = ""
         if ahead > 0 {
@@ -220,9 +223,12 @@ extension Git {
     /// merge is undone and nothing changes locally.
     func mergeRemote() throws -> String {
         guard isRepo else { throw AppError("The data folder is not a git repository.") }
+        let one = DataLock.of(root, "backupmanager-sync"); one.lock(); defer { one.unlock() }
         let l = DataLock.of(root); l.lock(); defer { l.unlock() }
+        recover()
         commitData("Update drive data")
         _ = try run("fetch", "-q")
+        try checkFormat()
         let behind = Int((try run("rev-list", "--count", "HEAD..@{u}")).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         if behind == 0 { _ = try run("push", "-q"); return "Nothing to merge: GitHub had nothing new. Pushed." }
         let ok = (try? run("merge", "--no-edit", "-q", "--no-ff", "-m", "Merge drive data from GitHub", "@{u}")) != nil

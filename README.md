@@ -62,7 +62,8 @@ Install**, which replaces the app in Applications and restarts it.
 
 - Every reading, scan, check and edit is committed to the data folder's git repository automatically.
 - A complete **Scan** also reads its drive, so used and free space match the files listed.
-- **Sync** commits anything pending, pulls and pushes, so other Macs get the data.
+- **Sync** commits anything pending, pulls and pushes, so other Macs get the data. The app also does it by itself when you open it, come
+  back to it, leave it or quit, and after a scan. **Backup Manager → Automatic Sync**: Sends Too, Only Receives or Off.
 - If two Macs changed the same data before syncing, Sync stops and changes nothing. Two buttons appear: **Merge…**
   combines both sides and pushes; **Use GitHub's Data…** drops this Mac's unsynced changes (git keeps a backup of them).
   What wins where: [DESIGN, Sync and merge](docs/DESIGN.md#sync-and-merge).
@@ -89,7 +90,7 @@ pushes and publishes a GitHub release with `BackupManager.zip`.
 
 ### Command line
 
-The data folder is the app's own unless `--data <folder>` is given.
+The data folder is the app's own unless `--data <folder>` is given (also to open the app on a scratch folder, without automatic sync).
 
 ```sh
 B="build/Backup Manager.app/Contents/MacOS/BackupManager"

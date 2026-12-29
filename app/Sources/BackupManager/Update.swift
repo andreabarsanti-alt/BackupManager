@@ -38,6 +38,7 @@ enum Update {
     /// Blocking; call off the main thread.
     static func check() -> UpdateInfo {
         var info = UpdateInfo(current: currentVersion, newer: false, checkedAt: isoNow())
+        if AutoSync.scratch { return info }
         var (data, code, err) = get(URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!, token: nil, accept: "application/vnd.github+json")
         if code == 404 || code == 401, let t = gitToken() {
             token = t

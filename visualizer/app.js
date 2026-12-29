@@ -50,7 +50,7 @@ function queueMove(path, to, merge) {
   if (path === to || (!merge && parentOf(path) === to)) return;
   queue({ op: merge ? "merge" : "move", path, to }, `${path} → ${describeTarget(to)}${merge ? " (merged)" : ""}`, path, to);
 }
-let RULES_EDIT = null, RULES_PREVIEW = null;   // the rules being edited (#/super/rules), and what they would change
+let RULES_EDIT = null, RULES_PREVIEW = null, RULES_FROM = "";   // the rules being edited (#/super/rules), and what they would change
 
 // ---------- formatting ----------
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -215,12 +215,14 @@ function siblings(v) {
 }
 
 // ---------- loading and actions ----------
-let LOADS = 0;
+let LOADS = 0, SYNCS = 0;
 async function load() {
   const n = ++LOADS;   // loads can overlap: only the latest one counts, an older answer must not replace it
   try {
-    const got = await Promise.all([api("GET", "/api/drives"), api("GET", "/api/git").catch(() => null), api("GET", "/api/content").catch(() => []), api("GET", "/api/folders").catch(() => [])]);
+    const syncs = SYNCS, got = await Promise.all([api("GET", "/api/drives"), api("GET", "/api/git").catch(() => null), api("GET", "/api/content").catch(() => []), api("GET", "/api/folders").catch(() => [])]);
     if (n !== LOADS) return;
+    if (!rulesChanged()) RULES_EDIT = null;   // not edited: show what is saved now
+    if (syncs !== SYNCS) got[1] = GIT;
     [D, GIT, CONTENT, FOLDERS] = got; ERR = D.last_error || ""; VIEW = {}; loadChanges();
   } catch (e) { if (n !== LOADS) return; ERR = e.message; }
   clearTimeout(POLL);
@@ -236,6 +238,19 @@ async function loadChanges(fresh = false) {
   if (!["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) render();   // not while typing
 }
 window.onDrivesChanged = load;
+const rulesChanged = () => !!RULES_EDIT && JSON.stringify(RULES_EDIT) !== RULES_FROM;
+/// After an automatic sync that brought nothing in: only the status line can have changed.
+window.onSyncDone = async () => {
+  const g = await api("GET", "/api/git").catch(() => null);
+  if (!g) return;
+  SYNCS++;                                 // a load under way has the status from before
+  if (JSON.stringify(g) === JSON.stringify(GIT)) return;
+  GIT = g; if (!window.pageEditing()) render();
+};
+/// Whether a reload would lose something being edited: changes from other Macs wait (asked by the app).
+window.pageEditing = () => !!BUSY || PENDING.length > 0 || rulesChanged() && location.hash.startsWith("#/super/rules") ||
+  [...document.querySelectorAll("input, textarea, select")].some(e => e.type === "checkbox" ? e.checked !== e.defaultChecked
+    : e.tagName === "SELECT" ? e.selectedIndex !== Math.max(0, [...e.options].findIndex(o => o.defaultSelected)) : e.value !== e.defaultValue);
 // Check for a newer release once at launch (git tags on the repository), quietly.
 api("GET", "/api/update").then(u => { UPDATE = u; render(); }).catch(() => {});
 window.addEventListener("hashchange", render);
@@ -436,11 +451,13 @@ function header(tab) {
   const g = GIT && GIT.repo ? `${GIT.changes ? GIT.changes + " uncommitted · " : ""}${GIT.ahead ? GIT.ahead + " to push · " : ""}${GIT.behind ? GIT.behind + " to pull · " : ""}last commit ${when(GIT.last_commit)}` : "data folder is not a git repository";
   return `<div class="top"><div><h1>Backup Manager</h1>
     <div class="sub">Read from macOS. Drives are only ever read, never written.</div></div>
-    <div class="sync"><span>${esc(g)}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}${GIT && GIT.repo && GIT.ahead && GIT.behind ? btn("Merge…", { act: "merge" }) + btn("Use GitHub's Data…", { act: "restore" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
+    <div class="sync"><span>${esc(g)}${GIT?.sync_error ? `<span class="sub" style="display:block;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(GIT.sync_error)}">Automatic sync: ${esc(GIT.sync_error)}</span>` : ""}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}${GIT && GIT.repo && GIT.ahead && GIT.behind ? btn("Merge…", { act: "merge" }) + btn("Use GitHub's Data…", { act: "restore" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
     ${UPDATE?.newer ? `<div class="job" style="margin-top:12px;background:var(--okb)"><div class="hd"><span><b>Backup Manager ${esc(UPDATE.latest)} is available</b> <span class="sub">(you have ${esc(UPDATE.current)})</span>${UPDATE.notes ? `<div class="sub" style="white-space:pre-wrap">${esc(UPDATE.notes)}</div>` : ""}</span>
       ${UPDATE.download ? btn("Download & Install", { act: "installUpdate" }, "primary") : UPDATE.url ? btn("Release page", { act: "openUrl", url: UPDATE.url }) : ""}</div></div>` : ""}
     <nav class="tabs"><a href="#/" class="${tab === "drives" ? "on" : ""}">Drives</a><a href="#/health" class="${tab === "health" ? "on" : ""}">Health</a><a href="#/backups" class="${tab === "backups" ? "on" : ""}">Backups</a><a href="#/content" class="${tab === "content" ? "on" : ""}">Volume content</a><a href="#/folders" class="${tab === "folders" ? "on" : ""}">Mac folders</a><a href="#/super" class="${tab === "super" ? "on" : ""}">Super drive</a><a href="#/copies" class="${tab === "copies" ? "on" : ""}">Copies</a><a href="#/duplicates" class="${tab === "duplicates" ? "on" : ""}">Duplicates</a></nav>
     ${ERR ? `<div class="msg">${esc(ERR)}</div>` : ""}
+    ${GIT?.update_app ? `<div class="msg">Update Backup Manager on this Mac: the data on GitHub is from a newer version. Nothing is sent or received until then.</div>` : ""}
+    ${GIT?.paused ? `<div class="msg">This Mac and GitHub both changed the same data. Nothing was changed here. Automatic sync is paused: choose <b>Merge…</b> to combine both, or <b>Use GitHub's Data…</b>.</div>` : ""}
     ${D?.read_only ? `<div class="msg">This account cannot write to the data folder ${esc(D.read_only)}: nothing you do here will be saved. See <a href="#/help/accounts">Help: other accounts</a>.</div>` : ""}
     ${D?.not_responding?.length ? `<div class="msg">macOS is not answering about ${D.not_responding.map(m => esc(m.replace("/Volumes/", ""))).join(", ")}: the drive probably dropped off.
       Unplug it, wait 30 seconds and connect it again (directly, ideally with another cable); if macOS stays stuck, restart the Mac. The app keeps working meanwhile.</div>` : ""}${BUSY ? `<p class="sub">${esc(BUSY)}…</p>` : ""}`;
@@ -1152,7 +1169,7 @@ function superSearchPage(q) {
 const TYPE_NAMES = { audio: "Audio", book: "Books", photo: "Photos", video: "Videos", project: "Video projects", document: "Documents", other: "Other", any: "Any file" };
 function rulesPage() {
   return loadingOr(fetchView("layout", "/api/layout"), L => {
-    if (!RULES_EDIT) RULES_EDIT = L.rules.map(r => ({ ...r }));
+    if (!RULES_EDIT) { RULES_EDIT = L.rules.map(r => ({ ...r })); RULES_FROM = JSON.stringify(RULES_EDIT); }
     const field = (i, k, ph) => `<input type="text" data-rule="${i}" data-field="${k}" value="${esc(RULES_EDIT[i][k])}" placeholder="${ph}" style="width:100%;box-sizing:border-box">`;
     const P = RULES_PREVIEW;
     return `<div class="crumbs"><a href="#/super">Super drive</a> <span>/ <b>Rules</b></span></div>
@@ -1438,7 +1455,7 @@ function helpPage() {
          ["readings/", "one line per Read of each drive: space, health counters, connection"], ["checks/", "filesystem checks, speed tests, surface reads"],
          ["scans/", "one line per content scan"], ["files/", "the file lists: path, size, date of every file (most of the size)"]]
          .map(([f, t]) => `<tr><td class="mono" style="font-size:12px">${f}</td><td>${t}</td></tr>`).join("")}</table>
-      ${ul(["Every change is committed by the app, so git history shows what changed and when; <b>Sync</b> pulls and pushes it to GitHub.",
+      ${ul(["Every change is committed by the app, so git history shows what changed and when; <b>Sync</b> pulls and pushes it to GitHub. The app also does it by itself (<b>Backup Manager → Automatic Sync</b>).",
             "Only in your account: the app's choice of data folder (per account) and the resume point of a paused surface read (~/Library/Application Support/BackupManager)."])}`)}
     ${sec("privacy", "Privacy", ul([
       "Your data is synced only to your own data repository on GitHub: keep it <b>private</b>, so that only accounts you allow can see it. The app's code and releases are in a separate <b>public</b> repository, which holds none of your data.",

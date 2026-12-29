@@ -49,9 +49,11 @@ final class API {
     let db: Database
     var git: Git { Git(root: db.root) }
     var onChange: (() -> Void)?
+    var autoSync: AutoSync?                            // only in the app, not from the command line
 
     private var jobs: [String: JobView] = [:]          // key: disk id
     private let jobsLock = NSLock()
+    var isBusy: Bool { jobsLock.lock(); defer { jobsLock.unlock() }; return !jobs.isEmpty }
     /// Whether a background job (scan, check) is running; the command line waits on it. Its last error, if any, is taken.
     func waitForJobs() -> String? {
         while true {
@@ -1208,13 +1210,14 @@ final class API {
             DispatchQueue.main.async { NSWorkspace.shared.open(u) }
             return ok
         case ("GET", 1, "git", _):
-            return try JSON.string(git.status())
+            var s = git.status(); s.syncError = autoSync?.error
+            return try JSON.string(s)
         case ("POST", 1, "sync", _):
-            return try JSON.string(["message": try git.sync()])
+            return try JSON.string(["message": try byHand(git.sync)])
         case ("POST", 1, "merge", _):
-            return try JSON.string(["message": try git.mergeRemote()])
+            return try JSON.string(["message": try byHand(git.mergeRemote)])
         case ("POST", 1, "restore", _):
-            return try JSON.string(["message": try git.restoreFromRemote()])
+            return try JSON.string(["message": try byHand(git.restoreFromRemote)])
         default:
             throw AppError("Unknown request \(method) \(path)")
         }

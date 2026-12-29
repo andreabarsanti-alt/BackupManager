@@ -25,9 +25,13 @@ struct Git {
         var ahead: Int
         var behind: Int
         var lastCommit: String?
+        var paused: Bool?          // automatic sync waits for a sync by hand, after a conflict
+        var updateApp: Bool?       // the data on GitHub needs a newer app
+        var syncError: String?     // of the last automatic sync
 
         enum CodingKeys: String, CodingKey {
             case repo, branch, remote, changes, ahead, behind, lastCommit = "last_commit"
+            case paused, updateApp = "update_app", syncError = "sync_error"
         }
     }
 
@@ -45,6 +49,8 @@ struct Git {
             if let m = h.range(of: "behind [0-9]+", options: .regularExpression) { s.behind = Int(h[m].dropFirst(7)) ?? 0 }
         }
         s.lastCommit = try? run("log", "-1", "--format=%cI").trimmingCharacters(in: .whitespacesAndNewlines)
+        s.paused = paused
+        s.updateApp = needsNewerApp
         return s
     }
 
@@ -54,21 +60,6 @@ struct Git {
         let l = DataLock.of(root); l.lock(); defer { l.unlock() }
         _ = try? run("add", "-A", "--", "data")
         _ = try? run("commit", "-q", "-m", message, "--", "data")
-    }
-
-    /// Commit, pull (rebase) and push. Returns a short report.
-    func sync() throws -> String {
-        guard isRepo else { throw AppError("The data folder is not a git repository.") }
-        let l = DataLock.of(root); l.lock(); defer { l.unlock() }      // no one writes while files are being pulled
-        commitData("Update drive data")
-        do {
-            _ = try run("pull", "--rebase", "--autostash", "-q")
-        } catch {
-            _ = try? run("rebase", "--abort")
-            throw AppError("Sync stopped: this Mac and GitHub both changed the same data. Nothing was changed locally. Use Merge to combine both, or Use GitHub's Data to drop this Mac's unsynced changes.\n\n\(error.localizedDescription)")
-        }
-        _ = try run("push", "-q")
-        return "Synced"
     }
 
     static var dataBranch: String { DataRepo.branch }

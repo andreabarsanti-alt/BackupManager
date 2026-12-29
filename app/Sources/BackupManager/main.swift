@@ -65,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Backup Manager"
         window.contentView = webView
-        window.setFrameAutosaveName("Main")
+        if !AutoSync.scratch { window.setFrameAutosaveName("Main") }
         if !window.setFrameUsingName("Main") { window.center() }
         window.delegate = self
         window.makeKeyAndOrderFront(nil)
@@ -77,6 +77,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         Hardware.watch { [weak self] in DispatchQueue.main.async { self?.notifyPage() } }
 
         NSApp.activate(ignoringOtherApps: true)
+        // `--data <folder>`: a scratch folder, not remembered (no automatic sync, no update check).
+        let args = CommandLine.arguments
+        if AutoSync.scratch {
+            guard let i = args.firstIndex(of: "--data"), i + 1 < args.count, open(dataRoot: URL(fileURLWithPath: args[i + 1])) else { print("No such data folder"); exit(2) }
+            return
+        }
         if let saved = UserDefaults.standard.string(forKey: Self.dataRootKey), open(dataRoot: URL(fileURLWithPath: saved)) {
             return
         }
@@ -113,13 +119,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     func open(dataRoot: URL) -> Bool {
         guard FileManager.default.fileExists(atPath: dataRoot.path) else { return false }
         SharedFolder.prepare(dataRoot)
+        Git(root: dataRoot).recover()
+        api?.autoSync?.close()
         let a = API(db: Database(root: dataRoot), recover: true)
-        a.onChange = { [weak self] in self?.notifyPage() }
+        a.onChange = { [weak self, weak a] in self?.notifyPage(); a?.autoSync?.tasksChanged() }
         api = a
         if Machine.chosenName == nil { askMachineName(firstRun: true) }
         adoptFolders()
-        UserDefaults.standard.set(dataRoot.path, forKey: Self.dataRootKey)
+        if !AutoSync.scratch { UserDefaults.standard.set(dataRoot.path, forKey: Self.dataRootKey) }
         loadPage()
+        startAutoSync(a)
         return true
     }
 
@@ -369,6 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             .separator(),
             item("Change Data Folder…", #selector(chooseDataFolderMenu(_:))),
             item("Data Repository…", #selector(editDataRepo(_:))),
+            autoSyncMenu(),
             item("Show Data Folder in Finder", #selector(revealDataFolder(_:))),
             item("This Mac's Name…", #selector(editMachineName(_:))),
             .separator(),
@@ -501,6 +511,7 @@ func runCLI() -> Never {
     }
     guard let root = opt("--data") ?? UserDefaults.standard.string(forKey: AppDelegate.dataRootKey)
     else { print("No data folder: pass --data <folder>"); exit(2) }
+    Git(root: URL(fileURLWithPath: root)).recover()
     let api = API(db: Database(root: URL(fileURLWithPath: root)))
     do {
         if let m = opt("--read") {
@@ -540,8 +551,9 @@ umask(0o002)
 if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--watch-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--print-changes", "--print-libraries", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
 
 // An unknown command-line option must not open the app by accident (Finder and `open` pass none of these).
-if let o = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--") && $0 != "--route" }) { print("Unknown option \(o)"); exit(2) }
+if let o = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--") && $0 != "--route" && $0 != "--data" }) { print("Unknown option \(o)"); exit(2) }
 
+AutoSync.scratch = CommandLine.arguments.contains("--data")
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

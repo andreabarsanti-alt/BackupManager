@@ -39,7 +39,7 @@ Backup Manager.app
         │  window.webkit.messageHandlers.api (method, path, body) → JSON
         ▼
   API.swift ──► Database.swift ──► data/ (text files, git)
-     │     └──► Git.swift (commit after each change, sync = pull + push), Merge.swift (Merge… / Use GitHub's Data…)
+     │     └──► Git.swift (commit after each change), AutoSync.swift (sync = pull + push, by hand and automatic), Merge.swift (Merge… / Use GitHub's Data…)
      └──► Hardware.swift + Connection.swift (diskutil, IORegistry)
 ```
 
@@ -81,6 +81,31 @@ user then chooses:
 Any other conflicted file stops the merge with nothing changed.
 
 **Use GitHub's Data…** drops this Mac's unsynced changes; git keeps them as `refs/backup/<branch>-<time>`.
+
+### Automatic sync
+
+`AutoSync.swift`; the same behaviour as in PhotoCatalog and AudioManager. The same sync as the button, in the background:
+
+| When | What |
+|---|---|
+| 1 s after opening; coming back to the app (at most once a minute) | Commit, pull, push |
+| Leaving the app; after a scan or check ends | The same, only if something is uncommitted or unpushed |
+| Quitting | Running reads are paused and saved first (`stopAll`), then the same if something is to be sent, 5 s at most; nothing to send: at once. Skipped if a scan is still running |
+
+- Menu **Automatic Sync**, per account (`automaticSync` in the preferences): Sends Too (default), Only Receives (never pushes), Off.
+- Not while a scan or check runs. Changes from other Macs also wait while the page holds something typed or arranged but not saved
+  (`pageEditing`). What waits is tried again every 15 s. The page is loaded again only when something came in.
+- **Locks**: one sync at a time in a folder (`.git/backupmanager-sync.lock`, also across accounts). The data lock is held only for the
+  commit and the rebase, so saving never waits for the network.
+- **Offline or not signed in**: git never asks, and commands have a time limit; the last error is shown small beside "N to push".
+- **Conflict**: nothing changes; `.git/backupmanager.paused` stops automatic sync for every account, with a message on the page, until Sync,
+  Merge… or Use GitHub's Data… succeeds.
+- **Cut short**: git and its helpers are stopped as a group. A rebase left half done is aborted at the next start or sync, before
+  anything is written (what the folder held is kept as `refs/backup/interrupted-<time>`), and an old `index.lock` is removed.
+- **Newer data**: if `data-format.json` (`{"version": N}`, root of the branch) on GitHub is above `dataFormat` in the code (1; the file does
+  not exist yet), nothing is pulled or pushed, by hand either: the page says to update the app.
+- **Off** on the command line (`--api` and the others, so also when PhotoCatalog calls), with `--data`, in development builds and with
+  `BM_DEBUG`, unless `BM_AUTOSYNC=1` (tests). The app started with `--data <folder>` does not remember the folder or look for updates.
 
 ## 4. Data files
 
