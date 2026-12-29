@@ -72,7 +72,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
         let ws = NSWorkspace.shared.notificationCenter
         for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
-            ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in Hardware.invalidate(); self?.notifyPage() }
+            ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] note in
+                if n == NSWorkspace.didUnmountNotification, let u = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL { TrashFolder.unmounted(u.path) }
+                Hardware.invalidate(); self?.notifyPage()
+            }
         }
         Hardware.watch { [weak self] in DispatchQueue.main.async { self?.notifyPage() } }
 

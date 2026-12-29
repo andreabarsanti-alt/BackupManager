@@ -82,7 +82,7 @@ enum EmptyFolders {
         }
     }
 
-    struct Cleaned: Encodable { var moved = 0; var kept = 0; var failed: [String] = [] }   // kept: no longer empty
+    struct Cleaned: Encodable { var moved = 0; var kept = 0; var failed: [String] = []; var hidden = false }   // kept: no longer empty
 
     /// Move these folders to the volume's Trash, each looked at again just before.
     static func clean(_ mount: String, _ paths: [String]) -> Cleaned {
@@ -90,10 +90,11 @@ enum EmptyFolders {
         for p in paths {
             autoreleasepool {
                 guard check(mount, p) != nil else { r.kept += 1; return }
-                do { try FileManager.default.trashItem(at: URL(fileURLWithPath: mount + "/" + p, isDirectory: true), resultingItemURL: nil); r.moved += 1 }
+                do { try TrashFolder.move(mount + "/" + p, on: mount); r.moved += 1 }
                 catch { r.failed.append("\(p): \(error.localizedDescription)") }
             }
         }
+        r.hidden = TrashFolder.hidden(mount)          // TrashFolder: not in the Finder's Trash until reconnected
         return r
     }
 }

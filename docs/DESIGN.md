@@ -295,6 +295,9 @@ optimized media) is never removed, only shown: it can be the last copy of a vide
 the same one. Checked again before the content of these folders goes to the Trash; refused while Final Cut or iMovie is open. Scans never
 list these files, so the scan stays right, apart from the space used.
 
+**Trash** (`TrashFolder.swift`): the Finder does not see a Trash folder made after the drive was connected, the first time an account
+trashes something there; nothing short of reconnecting (or a delete by the Finder itself) helps. The app then says to reconnect the drive.
+
 ### Verdict
 
 Shown on Drives and Health. Rules in `visualizer/app.js` (`RULES`, `verdict`).

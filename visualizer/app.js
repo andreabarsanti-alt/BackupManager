@@ -268,6 +268,8 @@ async function act(label, fn) {
   if (err) { ERR = err; render(); }
 }
 
+/// The Finder does not see a Trash made after the drive was connected (TrashFolder.swift).
+const RECONNECT = " This is the first time you use the Trash of this drive: to see these items in it, and to empty it, eject the drive and connect it again.";
 const ACTIONS = {
   read: b => act(b.device ? "Reading " + b.device : "Reading all", () => api("POST", "/api/read", b.device ? { device: b.device } : {})),
   sync: () => act("Syncing", () => api("POST", "/api/sync")),
@@ -293,7 +295,8 @@ const ACTIONS = {
       let r;
       try { r = await api("POST", `/api/volumes/${b.uuid}/empty`, { paths: l.map(f => f.path) }); } finally { delete EMPTY[b.uuid]; }
       if (r.failed.length) throw new Error(`${num(r.moved)} moved to the Trash, ${num(r.failed.length)} could not be moved. ${r.failed.slice(0, 3).join(" · ")}`);
-      if (r.kept) alert(`${num(r.moved)} moved to the Trash. ${num(r.kept)} left in place: no longer empty, or not there any more.`);
+      const kept = r.kept ? ` ${num(r.kept)} left in place: no longer empty, or not there any more.` : "";
+      if (kept || r.hidden && r.moved) alert(`${num(r.moved)} moved to the Trash.${kept}${r.hidden ? RECONNECT : ""}`);
     });
   },
   cleanCaches: b => {
@@ -303,7 +306,7 @@ const ACTIONS = {
       let r;
       try { r = await api("POST", `/api/volumes/${b.uuid}/caches`, { paths: l.map(c => c.path) }); } finally { delete CACHES[b.uuid]; }
       if (r.failed.length) throw new Error(`${bytes(r.bytes)} moved to the Trash, ${num(r.failed.length)} could not be moved. ${r.failed.slice(0, 3).join(" · ")}`);
-      alert(`${bytes(r.bytes)} moved to the Trash.${r.kept ? ` ${num(r.kept)} left in place: changed meanwhile.` : ""} Rescan the drive after emptying the Trash.`);
+      alert(`${bytes(r.bytes)} moved to the Trash.${r.kept ? ` ${num(r.kept)} left in place: changed meanwhile.` : ""}${r.hidden ? RECONNECT : ""} Rescan the drive after emptying the Trash.`);
     });
   },
   scanStop: b => act("Stopping", () => api("POST", `/api/volumes/${b.uuid}/stop`)),
@@ -1577,6 +1580,7 @@ function helpPage() {
       "<b>Changed since the scan</b>: macOS keeps a log of changes on each drive, also when another Mac makes them. The app reads what came after the scan and looks only at those folders. It says <b>can't tell</b> when the log was reset or no longer goes back to the scan, or the space used differs by more than 1 GB. Changes made by Windows or Linux may be missed; what apps change inside libraries, apart from the originals, is not looked at. Mac folders are not checked. A <b>Read</b> does not count as a scan.",
       "<b>Duplicates tab</b>: only files that are more than once on the same physical drive, by the same rule (name, name of the folder they are in, size, date). Volumes on one drive count together. You choose the folders to remove them from, in as many groups as you want, and one job does them all; it lists only files whose other copy is still on the drive when it is written, and sends them to the Trash. Files inside libraries are never listed.",
       "<b>Empty folders</b> (Volume content): folders with nothing inside but other empty folders and leftover system files (.DS_Store, ._ files, .localized, Thumbs.db, desktop.ini, .picasa.ini). Any other hidden file counts as content. Hidden folders, libraries and packages are left alone. Open a folder to clean only what is inside it.",
+      "<b>The Trash looks empty after cleaning?</b> The first time your account uses a drive's Trash, the Finder shows it only after the drive is ejected and connected again. Until then, emptying the Trash frees nothing there.",
       "<b>Video caches</b> (Volume content): the render and analysis files in Final Cut and iMovie libraries. They can go only when the event's originals are there; the others are listed with the reason. <b>Proxies and optimized media are never removed</b>: one can be the only copy left of a video. After a scan of the drive.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",

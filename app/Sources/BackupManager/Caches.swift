@@ -57,7 +57,7 @@ enum Caches {
         return out.sorted { ($0.bytes, $1.path) > ($1.bytes, $0.path) }
     }
 
-    struct Cleaned: Encodable { var moved = 0; var bytes: Int64 = 0; var kept = 0; var failed: [String] = [] }
+    struct Cleaned: Encodable { var moved = 0; var bytes: Int64 = 0; var kept = 0; var failed: [String] = []; var hidden = false }
 
     /// Move what is in these cache folders to the volume's Trash (the folders stay, empty, as Final Cut leaves them). Each
     /// must still be offered now.
@@ -68,11 +68,12 @@ enum Caches {
             guard let item = offered[p], removable.contains((p as NSString).lastPathComponent) else { r.kept += 1; continue }
             var ok = true
             for n in names(mount + "/" + p) ?? [] where n != ".DS_Store" {
-                do { try FileManager.default.trashItem(at: URL(fileURLWithPath: mount + "/" + p + "/" + n), resultingItemURL: nil) }
+                do { try TrashFolder.move(mount + "/" + p + "/" + n, on: mount) }
                 catch { ok = false; r.failed.append("\(p)/\(n): \(error.localizedDescription)") }
             }
             if ok { r.moved += 1; r.bytes += item.bytes }
         }
+        r.hidden = TrashFolder.hidden(mount)
         return r
     }
 
