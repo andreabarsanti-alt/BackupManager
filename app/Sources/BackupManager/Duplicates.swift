@@ -6,7 +6,7 @@ import Foundation
 /// a duplicate. Same file = the same rule as copies (SuperTree.copyKey), on the real paths.
 /// Files are grouped by the folders that hold the same things: the part their paths end with in common is dropped, so
 /// Books/Sheet Music/Real Books and Mobile/Sheet Music/Real Books are "Books" and "Mobile". For each group the user
-/// chooses the folder to remove the duplicates from: a FreeFileSync *delete* job, as in the Copies tab.
+/// chooses the folders to remove the duplicates from; one FreeFileSync *delete* job then does all of them, as in the Copies tab.
 
 struct DuplicatesView: Encodable {
     struct Drive: Encodable {
@@ -127,7 +127,7 @@ extension API {
     }
 
     /// Where a volume or Mac folder is now.
-    private func currentRoot(_ id: String) throws -> String {
+    func currentRoot(_ id: String) throws -> String {
         if let f = db.folders()[id] {
             guard db.isHere(f) else { throw AppError("\(f.name) is on \(f.machine) (account \(f.user)): open it there.") }
             return f.path
@@ -136,16 +136,19 @@ extension API {
         return m
     }
 
-    /// Write the FreeFileSync job that removes a group's duplicates from one of its folders (`from`: its position) and open
-    /// it, or show it in Finder. Looks at the drive first: a file is listed only if it and at least one other copy that
-    /// stays are still there as scanned, so a second job never removes the last one. `left`: files not listed for that reason.
-    func openDuplicatesJob(drive: String, group: String, from: Int, reveal: Bool) throws -> (file: String, files: Int, left: Int) {
-        guard let m = driveMembers()[drive], let g = duplicateGroups(try duplicates(m))[group], g.roots.indices.contains(from) else {
-            throw AppError("These duplicates are not in the last scan any more: reload (⌘R) and look again.")
-        }
-        let target = g.roots[from], root = try currentRoot(target.volume)
-        var roots: [String: String] = [target.volume: root]
-        for r in g.roots where roots[r.volume] == nil { roots[r.volume] = try? currentRoot(r.volume) }
+    struct DuplicatesPick { var group: String; var from: [Int] }      // `from`: positions of the folders to remove from
+
+    /// Write one FreeFileSync job (one per volume, when a drive has several) that removes the duplicates of the groups chosen
+    /// from the folders chosen in each, and open it, or show it in Finder. Looks at the drive first: a file is listed only if
+    /// it and at least one other copy, in a folder not chosen, are still there as scanned, so the last one is never removed.
+    /// `left`: files not listed for that reason.
+    func openDuplicatesJob(drive: String, picks: [DuplicatesPick], reveal: Bool) throws -> (jobs: [String], files: Int, left: Int) {
+        guard !picks.isEmpty, picks.allSatisfy({ !$0.from.isEmpty }) else { throw AppError("Choose the folders to remove duplicates from first.") }
+        guard Set(picks.map(\.group)).count == picks.count else { throw AppError("The same folders were chosen twice.") }
+        let gone = AppError("Some of these duplicates are not in the last scan any more: reload (⌘R) and choose again.")
+        guard let m = driveMembers()[drive] else { throw gone }
+        let groups = duplicateGroups(try duplicates(m))
+        var roots: [String: String] = [:], tried = Set<String>()
         /// The file's identity on its volume, if it is as scanned.
         func asScanned(_ p: Place, _ f: DuplicatesView.File) -> String? {
             var s = stat()
@@ -153,22 +156,37 @@ extension API {
                   Int64(s.st_size) == f.size, Int64(s.st_mtimespec.tv_sec) == f.mtime else { return nil }
             return "\(s.st_dev):\(s.st_ino)"
         }
-        var files: [FileEntry] = [], left = 0
-        for f in g.files where FreeFileSync.deletable(f.places[from].path) {
-            guard let me = asScanned(f.places[from], f),
-                  f.places.indices.contains(where: { i in i != from && asScanned(f.places[i], f).map { $0 != me } ?? false }) else { left += 1; continue }
-            files.append(FileEntry(path: f.places[from].path, size: f.size, mtime: f.mtime))
+        var files: [String: [FileEntry]] = [:], folders: [String: [String]] = [:], left = 0       // by volume
+        for pick in picks {
+            guard let g = groups[pick.group], pick.from.allSatisfy(g.roots.indices.contains) else { throw gone }
+            let from = Set(pick.from)
+            guard from.count < g.roots.count else { throw AppError("One folder of each group must keep its files.") }
+            for i in from { let v = g.roots[i].volume; if roots[v] == nil { roots[v] = try currentRoot(v); tried.insert(v) } }
+            for r in g.roots where tried.insert(r.volume).inserted { roots[r.volume] = try? currentRoot(r.volume) }
+            for i in from { folders[g.roots[i].volume, default: []].append(g.roots[i].path.isEmpty ? "the top of the drive" : g.roots[i].path) }
+            for f in g.files {
+                let ids = f.places.map { asScanned($0, f) }
+                let staying = Set(f.places.indices.filter { !from.contains($0) }.compactMap { ids[$0] })
+                for i in from where FreeFileSync.deletable(f.places[i].path) {
+                    // A hard link of the file that stays takes no space: not a duplicate to remove.
+                    guard let me = ids[i], !staying.isEmpty, !staying.contains(me) else { left += 1; continue }
+                    files[f.places[i].volume, default: []].append(FileEntry(path: f.places[i].path, size: f.size, mtime: f.mtime))
+                }
+            }
         }
         guard !files.isEmpty else {
             throw AppError(left > 0 ? "Nothing to remove there: the files, or their other copies, are not on the drive as in the last scan. Rescan it and look again." : "None of these files can be removed by a job.")
         }
-        let folder = target.path.isEmpty ? "top" : target.path, label = volumeLabel(target.volume)
-        let kept = g.roots.indices.filter { $0 != from }.map { g.roots[$0].shown.isEmpty ? "the top of the drive" : g.roots[$0].shown }.joined(separator: " and ")
-        let job = SyncJob(kind: "delete", title: "Remove duplicates from \(label), \(folder)",
-                          intent: "\(files.count) files that are also in \(kept) on the same drive. Review the list, then Synchronize: they go to the Trash.",
-                          effects: [], files: files.count, bytes: files.reduce(0) { $0 + $1.size }, places: [],
-                          include: files.map { FreeFileSync.item($0.path).text }.sorted())
-        return (try writeDeleteJob(job, root: root, name: "Remove duplicates from \(label) - \(folder.suffix(80))", reveal: reveal), files.count, left)
+        var jobs: [String] = []
+        for (volume, list) in files.sorted(by: { $0.key < $1.key }) {
+            let label = volumeLabel(volume), places = folders[volume]!.sorted()
+            let job = SyncJob(kind: "delete", title: "Remove duplicates from \(label)",
+                              intent: "\(list.count) files that are also elsewhere on the same drive, removed from: \(places.joined(separator: "; ")). Review the list, then Synchronize: they go to the Trash.",
+                              effects: [], files: list.count, bytes: list.reduce(0) { $0 + $1.size }, places: [],
+                              include: list.map { FreeFileSync.item($0.path).text }.sorted())
+            jobs.append(try writeDeleteJob(job, root: roots[volume]!, name: "Remove duplicates from \(label)", reveal: reveal))
+        }
+        return (jobs, files.values.reduce(0) { $0 + $1.count }, left)
     }
 
     /// Show a file or folder of a scanned volume or Mac folder in Finder.

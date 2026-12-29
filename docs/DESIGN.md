@@ -276,6 +276,13 @@ when a folder was created, moved or renamed) and compares them with the file lis
   about an older scan is dropped. Mac folders are not checked. A reading never counts as a scan.
 - Backups, Copies and Duplicates show the volumes that are not *unchanged*, and opening a job checks again and asks first.
 
+### Empty folders
+
+`EmptyFolders.swift`, the only place where the app itself changes a drive. A connected volume is looked at when its Volume content
+page is shown (about a second; nothing is stored). Empty = only empty folders and leftover files (`junkNames`, small `._` files);
+anything in doubt is content: other hidden items, links, other volumes, packages, libraries, names that cannot be read. The outermost
+folder is moved to the volume's Trash, after being checked again. Scans list only files, so cleaning does not make one out of date.
+
 ### Verdict
 
 Shown on Drives and Health. Rules in `visualizer/app.js` (`RULES`, `verdict`).
@@ -361,13 +368,14 @@ and so are a Mac's scanned folders (a listed folder inside another counts its fi
 never a duplicate. Same rule as copies (`SuperTree.copyKey`), on the real paths. Per drive: the files, their extra copies beyond
 the first, the groups of folders holding the same files, and the largest 1,000 files. Groups drop the end the paths have in common
 (`Books/Sheet Music/Real Books` and `Mobile/Sheet Music/Real Books` → `Books` and `Mobile`), so one job covers a whole tree. The
-user chooses the folder to remove a group's duplicates from (*delete* job). When the job is written, each file and at least one other
-copy that stays (another file, not a hard link) must be on the drive with the scanned size and date, or the file is left out: after
+user chooses the folders to remove duplicates from, in any number of groups; at least one folder of each group keeps its files. One
+*delete* job covers all the choices (one per volume, when a drive has several). When the job is written, each file and at least one other
+copy in a folder not chosen (another file, not a hard link) must be on the drive with the scanned size and date, or the file is left out: after
 one job has run, a job for the other folder cannot remove the last copy. Two jobs opened together can: the page says to finish one first.
 
 ### FreeFileSync jobs
 
-`FreeFileSync.swift`. The app never copies or deletes: it writes a `.ffs_gui` job (in
+`FreeFileSync.swift`. The app never copies or deletes files: it writes a `.ffs_gui` job (in
 `~/Library/Application Support/BackupManager/freefilesync/`), opens it, and the user reviews it and presses Synchronize. Each job is
 limited by its include filter to the files found by the last scans. Volumes are found by UUID and the job uses their current mount
 points, so they must be connected.

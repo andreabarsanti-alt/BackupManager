@@ -10,6 +10,8 @@ let UPDATE = null;   // checked once per launch: { current, latest, newer, url, 
 let D = null, GIT = null, CONTENT = [], FOLDERS = [], ERR = "", BUSY = "", POLL = null;
 let VIEW = {};
 let CHANGES = {};   // volume → changed since its last scan, or not (/api/changes)
+let EMPTY = {};     // connected volume → { at, list }: its empty folders (/api/volumes/<uuid>/empty)
+let DUP_PICKS = {};   // drive → { group id: [positions of the folders to remove its duplicates from] }
 let SUPER_FILTER = "all";
 let ARRANGE = false, MOVING = null;
 const EXPANDED = new Set();
@@ -282,6 +284,16 @@ const ACTIONS = {
     act("Saving", () => api("POST", `/api/volumes/${b.uuid}/obsolete`, { obsolete: !!b.on }));
   },
   scan: b => act("Starting scan", () => api("POST", `/api/volumes/${b.uuid}/scan`)),
+  cleanEmpty: b => {
+    const l = emptyIn(b.uuid, b.path), junk = l.filter(f => f.junk).length;
+    if (!l.length || !confirm(`Move ${num(l.length)} empty folder${l.length === 1 ? "" : "s"} to the Trash?\n\n${b.path ? `In ${b.path}, on` : "On"} ${labelOf(b.uuid)}.${junk ? ` ${num(junk)} of them hold${junk === 1 ? "s" : ""} only leftover system files (.DS_Store, Thumbs.db…), which go too.` : ""} Each folder is checked again first: one that is no longer empty stays.`)) return;
+    act("Moving empty folders to the Trash", async () => {
+      let r;
+      try { r = await api("POST", `/api/volumes/${b.uuid}/empty`, { paths: l.map(f => f.path) }); } finally { delete EMPTY[b.uuid]; }
+      if (r.failed.length) throw new Error(`${num(r.moved)} moved to the Trash, ${num(r.failed.length)} could not be moved. ${r.failed.slice(0, 3).join(" · ")}`);
+      if (r.kept) alert(`${num(r.moved)} moved to the Trash. ${num(r.kept)} left in place: no longer empty, or not there any more.`);
+    });
+  },
   scanStop: b => act("Stopping", () => api("POST", `/api/volumes/${b.uuid}/stop`)),
   go: b => { location.hash = b.href; },
   deleteJob: async b => {
@@ -290,11 +302,20 @@ const ACTIONS = {
     try { await api("POST", "/api/copies/job", { list: b.list, reveal: !!b.reveal }); ERR = ""; } catch (e) { ERR = e.message; }
     BUSY = ""; render();
   },
+  dupPick: b => {
+    const picks = DUP_PICKS[b.drive] ||= {}, from = picks[b.group] ||= [], i = +b.from;
+    from.includes(i) ? from.splice(from.indexOf(i), 1) : from.push(i);
+    if (!from.length) delete picks[b.group];
+    render();
+  },
+  dupClear: b => { delete DUP_PICKS[b.drive]; render(); },
   duplicatesJob: async b => {
     if (!await scansHold(CONTENT.filter(c => c.volume.disk_id === b.drive).map(c => c.volume.uuid))) return render();
+    const v = VIEW["duplicates:" + b.drive], picks = v?.groups ? dupPicked(b.drive, v).map(p => ({ group: p.g.id, from: p.from })) : [];
     BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
     let left = 0;
-    try { left = (await api("POST", "/api/duplicates/job", { drive: b.drive, group: b.group, from: +b.from, reveal: !!b.reveal })).left; ERR = ""; } catch (e) { ERR = e.message; }
+    // The choices stay until cleared: after Synchronize and a rescan these groups are gone from the page.
+    try { left = (await api("POST", "/api/duplicates/job", { drive: b.drive, picks, reveal: !!b.reveal })).left; ERR = ""; } catch (e) { ERR = e.message; }
     BUSY = ""; render();
     if (left) alert(`${num(left)} file${left === 1 ? " was" : "s were"} left out of the job: they, or their other copies, are not on the drive as in the last scan. Rescan it to see where things are.`);
   },
@@ -450,7 +471,7 @@ async function scansHold(uuids) {
 function header(tab) {
   const g = GIT && GIT.repo ? `${GIT.changes ? GIT.changes + " uncommitted · " : ""}${GIT.ahead ? GIT.ahead + " to push · " : ""}${GIT.behind ? GIT.behind + " to pull · " : ""}last commit ${when(GIT.last_commit)}` : "data folder is not a git repository";
   return `<div class="top"><div><h1>Backup Manager</h1>
-    <div class="sub">Read from macOS. Drives are only ever read, never written.</div></div>
+    <div class="sub">Read from macOS. Files are never changed; only empty folders can be cleaned, when you ask.</div></div>
     <div class="sync"><span>${esc(g)}${GIT?.sync_error ? `<span class="sub" style="display:block;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(GIT.sync_error)}">Automatic sync: ${esc(GIT.sync_error)}</span>` : ""}</span>${GIT && GIT.repo ? btn("Sync", { act: "sync" }) : ""}${GIT && GIT.repo && GIT.ahead && GIT.behind ? btn("Merge…", { act: "merge" }) + btn("Use GitHub's Data…", { act: "restore" }) : ""}<a href="#/help" class="sub">Help</a><span class="sub">v${esc(UPDATE?.current || "")}</span></div></div>
     ${UPDATE?.newer ? `<div class="job" style="margin-top:12px;background:var(--okb)"><div class="hd"><span><b>Backup Manager ${esc(UPDATE.latest)} is available</b> <span class="sub">(you have ${esc(UPDATE.current)})</span>${UPDATE.notes ? `<div class="sub" style="white-space:pre-wrap">${esc(UPDATE.notes)}</div>` : ""}</span>
       ${UPDATE.download ? btn("Download & Install", { act: "installUpdate" }, "primary") : UPDATE.url ? btn("Release page", { act: "openUrl", url: UPDATE.url }) : ""}</div></div>` : ""}
@@ -493,7 +514,7 @@ function renderPage() {
   if (h.startsWith("#/folders")) { el.innerHTML = header("folders") + foldersPage(h); return; }
   if (h.startsWith("#/super")) { el.innerHTML = header("super") + superPage(h) + pendingBar(); return; }
   if (h.startsWith("#/copies")) { el.innerHTML = header("copies") + copiesPage(h); return; }
-  if (h.startsWith("#/duplicates")) { el.innerHTML = header("duplicates") + duplicatesPage(h); return; }
+  if (h.startsWith("#/duplicates")) { el.innerHTML = header("duplicates") + duplicatesPage(h) + dupBar(h); return; }
   if (tab === "content") { el.innerHTML = header(tab) + contentPage(h); return; }
   if (!D) { el.innerHTML = header(tab) + (ERR ? "" : `<p class="sub">Loading…</p>`); return; }
   const find = re => { const m = h.match(re); return m && D.disks.find(x => x.disk.id === decodeURIComponent(m[1])); };
@@ -509,7 +530,7 @@ const spaceCell = (r, size) => {
   const used = r.volumes.reduce((a, x) => a + x.used_bytes, 0);
   // Volumes sharing an APFS container each count the same free space: together they cannot exceed the drive.
   const tot = Math.min(r.volumes.reduce((a, x) => a + x.total_bytes, 0), size || Infinity);
-  return `${ubar(used, tot)}<span class="sub">${bytes(tot - used)} free · ${pct(used, tot)}% used</span>`;
+  return `${ubar(used, tot)}<span class="sub">${bytes(tot - used)} free · ${tot && used < tot && pct(used, tot) === 100 ? (Math.floor(used / tot * 1000) / 10).toFixed(1) : pct(used, tot)}% used</span>`;
 };
 const serialText = d => d.serial || (d.enclosure?.serial_text ? d.enclosure.serial_text : d.enclosure?.serial) || "not reported";
 const encName = e => e ? [e.vendor, e.product].filter(Boolean).join(" ") : "";
@@ -954,6 +975,32 @@ const sinceScan = (c, here) => `${changePill(Object.keys(CHANGES).find(u => CHAN
   c.state === "changed" ? `<details open><summary>${changeCounts(c)}</summary><pre>${esc(c.folders.map(f => f || "(top of the drive)").join("\n"))}${c.folder_count > c.folders.length ? `\n… ${num(c.folder_count)} folders` : ""}</pre></details>`
   : c.state === "unknown" ? `<div class="sub">${esc(c.reason || "")}</div>` : ""}`;
 
+/// The empty folders of a connected volume. Looked for on the drive when its page is shown, again after 15 seconds at the
+/// earliest; the page does not wait, and is drawn again only when the answer changed.
+function emptyIn(uuid, path) {
+  return (EMPTY[uuid]?.list || []).filter(f => !path || f.path.startsWith(path + "/"));
+}
+function lookForEmpty(uuid) {
+  const e = EMPTY[uuid] ||= { at: 0, list: [] };
+  if (Date.now() - e.at < 15000) return;
+  e.at = Infinity;
+  api("GET", `/api/volumes/${uuid}/empty`).catch(() => []).then(l => {
+    e.at = Date.now();
+    if (EMPTY[uuid] !== e || JSON.stringify(l) === JSON.stringify(e.list)) return;
+    e.list = l; if (!window.pageEditing()) render();
+  });
+}
+function emptyCard(c, path) {
+  const uuid = c.volume.uuid;
+  if (!c.mount || scanJob(uuid)) return "";
+  lookForEmpty(uuid);
+  const l = emptyIn(uuid, path), junk = l.filter(f => f.junk).length, shown = 1000;
+  if (!l.length) return "";
+  return `<div class="card" style="margin:12px 0"><div class="hd"><span><b>${num(l.length)} empty folder${l.length === 1 ? "" : "s"}</b>${path ? " in here" : ""}${junk ? ` <span class="sub">${num(junk)} with only leftover system files (.DS_Store, Thumbs.db…)</span>` : ""}</span>
+    ${btn("Clean empty folders…", { act: "cleanEmpty", uuid, path })}</div>
+    <details data-k="empty:${esc(uuid)}" ${OPEN_LISTS.has("empty:" + uuid) ? "open" : ""}><summary>Show them</summary><pre>${esc(l.slice(0, shown).map(f => f.path + (f.junk ? "   (leftover files)" : "")).join("\n"))}${l.length > shown ? `\n… ${num(l.length - shown)} more` : ""}</pre></details></div>`;
+}
+
 function volumePage(c, path) {
   const uuid = c.volume.uuid, s = c.last_scan, job = scanJob(uuid);
   const v = s ? fetchView("folder:" + uuid + ":" + path, `/api/volumes/${uuid}/folder/${segs(path)}`) : null;
@@ -994,7 +1041,7 @@ function volumePage(c, path) {
     <div class="hd"><h2 style="margin:6px 0">${esc(volName(c))}</h2>
       <div class="btns">${job ? btn(job.measuring != null ? "Skip measuring" : "Stop scan", { act: "scanStop", uuid }) : c.mount ? btn("Rescan", { act: "scan", uuid }) : `<span class="sub">connect to rescan</span>`}</div></div>
     ${job ? `<div class="job">${jobBlock(job, null, true)}</div>` : ""}
-    ${!s ? `<div class="card empty">Not scanned yet.</div>` : `${top}<h2>Folders</h2><div class="crumbs">${crumbs}</div>${loadingOr(v, folder)}
+    ${!s ? `<div class="card empty">Not scanned yet.</div>` : `${top}<h2>Folders</h2><div class="crumbs">${crumbs}</div>${emptyCard(c, path)}${loadingOr(v, folder)}
       ${!path ? `<details style="margin-top:14px"><summary>Largest files</summary>${loadingOr(fetchView("largest:" + uuid, `/api/volumes/${uuid}/largest`), l =>
         `<div class="tw"><table>${l.map(f => `<tr><td>${esc(f.path)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td></tr>`).join("")}</table></div>`)}</details>` : ""}`}`;
 }
@@ -1371,6 +1418,24 @@ function copiesPage(h) {
 }
 
 // ---------- duplicates ----------
+/// The choices made on a drive's page that still hold: [{ g, from, files, bytes }].
+function dupPicked(id, v) {
+  return v.groups.filter(g => DUP_PICKS[id]?.[g.id]).map(g => {
+    const from = DUP_PICKS[id][g.id].filter(i => g.folders[i]?.here && g.folders[i].removable.files).sort((a, b) => a - b);
+    return { g, from, files: from.reduce((n, i) => n + g.folders[i].removable.files, 0), bytes: from.reduce((n, i) => n + g.folders[i].removable.bytes, 0) };
+  }).filter(p => p.from.length && p.from.length < p.g.folders.length);
+}
+/// Fixed at the bottom of the window while folders are chosen.
+function dupBar(h) {
+  const id = h.split("/")[2] ? decodeURIComponent(h.split("/")[2]) : "", v = VIEW["duplicates:" + id];
+  const l = v?.groups ? dupPicked(id, v) : [];
+  try { document.body.classList.toggle("haspending", !!l.length); } catch {}
+  if (!l.length) return "";
+  const files = l.reduce((n, p) => n + p.files, 0), n = l.reduce((n, p) => n + p.from.length, 0);
+  return `<div class="pendingbar"><div class="hd"><b>${num(files)} file${files === 1 ? "" : "s"} to remove from ${num(n)} folder${n === 1 ? "" : "s"} · ${bytes(l.reduce((n, p) => n + p.bytes, 0))}</b>
+    <div class="btns" style="margin:0">${btn("Open in FreeFileSync", { act: "duplicatesJob", drive: id, reveal: "" }, "primary")}${btn("Show job file", { act: "duplicatesJob", drive: id, reveal: "1" })}${btn("Clear", { act: "dupClear", drive: id })}</div></div></div>`;
+}
+
 function duplicatesPage(h) {
   const id = h.split("/")[2] ? decodeURIComponent(h.split("/")[2]) : "";
   if (!id) return changesNote() + loadingOr(fetchView("duplicates", "/api/duplicates"), v => `
@@ -1383,18 +1448,19 @@ function duplicatesPage(h) {
   const name = p => esc(p.shown || "(top of the drive)");
   return `<p class="sub"><a href="#/duplicates">← Duplicates</a></p>${changesNote(CONTENT.filter(c => c.volume.disk_id === id).map(c => c.volume.uuid))}${loadingOr(fetchView("duplicates:" + id, "/api/duplicates", { drive: id }), v => {
     const row = (g, f, i) => {
-      const job = (t, reveal, cls) => btn(t, { act: "duplicatesJob", drive: id, group: g.id, from: i, reveal }, cls);
+      const from = DUP_PICKS[id]?.[g.id] || [], on = from.includes(i), last = !on && from.length >= g.folders.length - 1;
       return `<tr><td>${name(f.place)}</td><td class="r"><div class="btns" style="justify-content:flex-end;margin:0">${f.here ? btn("Show in Finder", { act: "finder", volume: f.place.volume, path: f.place.path }) : ""}${
         !f.removable.files ? `<span class="sub">inside a library, hidden, or a name FreeFileSync cannot filter exactly: no job</span>`
         : !f.here ? `<span class="sub">${esc(f.note || "")}</span>`
-        : job(`Remove ${num(f.removable.files)} from here`, "", "primary") + job("Show job file", "1")}</div></td></tr>`;
+        : last ? `<span class="sub">keeps its files</span>`
+        : btn(`${on ? "✓ " : ""}Remove ${num(f.removable.files)} from here`, { act: "dupPick", drive: id, group: g.id, from: i }, on ? "primary" : "")}</div></td></tr>`;
     };
     return `<h2 style="margin:6px 0">${esc(v.drive.label)}</h2>
     ${!v.drive.files ? `<p class="sub">No file is on this drive more than once.</p>` : `
     <p><b>${num(v.drive.files)} file${v.drive.files === 1 ? "" : "s"}</b> on this drive more than once. The extra copies: ${tallyTxt(v.drive.extra)}.</p>
     <h2>Folders with the same files${v.groups_total > v.groups.length ? ` <span class="sub" style="font-weight:400">· first ${num(v.groups.length)} of ${num(v.groups_total)}</span>` : ""}</h2>
-    <p class="sub"><b>Choose the folder to remove the duplicates from</b>; the other keeps them. The button opens a FreeFileSync job listing only those files. <b>Nothing is deleted until you review it there and press Synchronize</b>; they go to the Trash.
-      Finish one job of a group before opening another: a file whose other copy is already gone is then left out. Matched by name, size and date, not by content. If the drive has a backup, do the same there. Rescan after.</p>
+    <p class="sub"><b>Choose the folders to remove the duplicates from</b>, in as many groups as you want; in each, one folder keeps its files. Then <b>Open in FreeFileSync</b>, at the bottom, makes one job for all of them. <b>Nothing is deleted until you review it there and press Synchronize</b>; they go to the Trash.
+      Finish one job before opening another: a file whose other copy is already gone is then left out. Matched by name, size and date, not by content. If the drive has a backup, do the same there. Rescan after.</p>
     ${v.groups.map(g => `<div class="card" style="margin-bottom:12px"><div class="hd"><b>${num(g.files)} file${g.files === 1 ? "" : "s"} in ${g.folders.length} places</b><span class="num">${bytes(g.extra.bytes)} extra</span></div>
       <table>${g.folders.map((f, i) => row(g, f, i)).join("")}</table></div>`).join("")}
     ${fold("dup:" + id + ":files", `Files${v.drive.files > v.list.length ? ` <span class="sub" style="font-weight:400">· largest ${num(v.list.length)} of ${num(v.drive.files)}</span>` : ""}`,
@@ -1414,15 +1480,15 @@ function helpPage() {
   return `<h2>Help</h2>
     <p class="sub">Backup Manager ${esc(info.version || "")} · data folder ${code(info.data_folder || "")} (branch ${code(info.branch || "")}) · ${esc(info.machine || "")} · ${esc(info.user || "")}</p>
     ${sec("overview", "What the app does", `<p>Backup Manager keeps a record of your backup drives: what they are, how healthy they are, what is on them,
-      and whether every file has a copy. It only ever <b>reads</b> drives; copying, deleting and repairing are up to you.</p>${ul([
+      and whether every file has a copy. It only <b>reads</b> drives, except for moving empty folders to the Trash when you ask; copying, deleting and repairing are up to you.</p>${ul([
       "<b>Drives</b>: hardware of every drive read; label, location, purchase date, notes; format advice; speed; backup role per volume.",
       "<b>Health</b>: a verdict per drive (Healthy / Watch / At risk) and the checks you start: filesystem check, speed test, surface read.",
       "<b>Backups</b>: a primary volume and its copies, compared file by file.",
-      "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan.",
+      "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan. On a connected drive with empty folders, <b>Clean empty folders…</b> moves them to the Trash.",
       "<b>Changed since the scan?</b> When a drive is connected, the app checks if its files changed after the last scan, and says so wherever a scan is used.",
       "<b>Mac folders</b>: folders on a Mac that need backing up, and which of their files have no copy on a drive yet.",
       "<b>Copies</b>: files with one copy, two, or more than two; for more than two, FreeFileSync jobs to delete the extra copies (from a Mac, from a drive outside the backup, or from one of two backups).",
-      "<b>Duplicates</b>: files that are more than once on the same physical drive, and the folders holding them; Show in Finder, and FreeFileSync jobs to remove them from the folder you choose.",
+      "<b>Duplicates</b>: files that are more than once on the same physical drive, and the folders holding them; Show in Finder, and one FreeFileSync job to remove them from all the folders you choose.",
       "<b>Super drive</b>: everything together, sorted by type (audio, books, photos, videos…), with the number of copies of each file."])}`)}
     ${sec("accounts", "Other accounts on this Mac", `<p>The app in <b>Applications</b> serves every account, and all accounts can use <b>one data folder</b>:
       ${code("/Users/Shared/BackupManagerData")}. What one account does, the other sees (press ⌘R to refresh).</p>${ol([
@@ -1460,7 +1526,7 @@ function helpPage() {
     ${sec("privacy", "Privacy", ul([
       "Your data is synced only to your own data repository on GitHub: keep it <b>private</b>, so that only accounts you allow can see it. The app's code and releases are in a separate <b>public</b> repository, which holds none of your data.",
       "The data contains drive details, file and folder <b>names</b>, sizes and dates, and the paths of Mac folders, never file contents.",
-      "Drives are only read: nothing is ever written to them."]))}
+      "Drives are only read. The one exception is <b>Clean empty folders…</b> (Volume content), which moves empty folders to the drive's Trash after you confirm."]))}
     ${sec("updates", "Updates", ul([
       "At launch the app checks GitHub for a newer release and shows a banner with <b>Download & Install</b>: it replaces the app in Applications (for every account on this Mac) and restarts; or use <b>Help → Check for Updates…</b>. The data repository is a setting: <b>Backup Manager → Data Repository…</b>.",
       "If the banner shows <b>Release page</b> instead, it opens in your browser (no sign-in needed): download the zip, unzip it and replace the app in Applications. After any update, check Full Disk Access again.",
@@ -1477,7 +1543,8 @@ function helpPage() {
       "<b>Backups</b>: a copy is compared path by path with its primary: identical, missing, different (size or date), moved (same name, size and date elsewhere), only on the copy.",
       "<b>Copies tab</b>: each file counted once. A backup is <b>complete</b> for a file when its primary and copy both hold it. With one, the file's copies on a Mac or on drives outside it can go; with two, you choose the backup to remove it from. Jobs list each file by name (never a whole folder), skip files inside libraries, and send them to the Trash.",
       "<b>Changed since the scan</b>: macOS keeps a log of changes on each drive, also when another Mac makes them. The app reads what came after the scan and looks only at those folders. It says <b>can't tell</b> when the log was reset or no longer goes back to the scan, or the space used differs by more than 1 GB. Changes made by Windows or Linux may be missed; what apps change inside libraries, apart from the originals, is not looked at. Mac folders are not checked. A <b>Read</b> does not count as a scan.",
-      "<b>Duplicates tab</b>: only files that are more than once on the same physical drive, by the same rule (name, name of the folder they are in, size, date). Volumes on one drive count together. You choose the folder to remove them from; the job lists only files whose other copy is still on the drive when it is written, and sends them to the Trash. Files inside libraries are never listed.",
+      "<b>Duplicates tab</b>: only files that are more than once on the same physical drive, by the same rule (name, name of the folder they are in, size, date). Volumes on one drive count together. You choose the folders to remove them from, in as many groups as you want, and one job does them all; it lists only files whose other copy is still on the drive when it is written, and sends them to the Trash. Files inside libraries are never listed.",
+      "<b>Empty folders</b> (Volume content): folders with nothing inside but other empty folders and leftover system files (.DS_Store, ._ files, .localized, Thumbs.db, desktop.ini, .picasa.ini). Any other hidden file counts as content. Hidden folders, libraries and packages are left alone. Open a folder to clean only what is inside it.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
       "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed, and the rest is counted after the scan is saved, so an incomplete library on a copy is reported (previews, renders and caches the apps make again do not count); hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;

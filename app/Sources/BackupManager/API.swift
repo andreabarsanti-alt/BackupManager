@@ -19,6 +19,7 @@ import AppKit
 ///   POST   /api/volumes/<uuid>/obsolete    {obsolete: true | false}  the volume no longer exists (reformatted or replaced)
 ///   POST   /api/volumes/<uuid>/checksum    {action: start | resume | pause}  SHA-256 of every file of the last scan
 ///   POST   /api/volumes/<uuid>/scan        list every file (read-only)    POST /api/volumes/<uuid>/stop
+///   GET    /api/volumes/<uuid>/empty       its empty folders, looked for now    POST {paths}: move these to the Trash if still empty
 ///   GET    /api/search/<words>             files whose path contains all words, across volumes
 ///   GET    /api/backups                    backups (primary + copies) with comparison summaries, suggestions, volumes
 ///   GET    /api/backups/<id>/compare/<copy uuid>   full comparison     POST /api/backups {name, primary, copies, replacing}
@@ -30,7 +31,7 @@ import AppKit
 ///   GET    /api/copies                     {copies: 1|2|3+} files by number of copies; for 3+ what can be deleted
 ///   GET    /api/changes                    {fresh?} volume → changed since its last scan, or not (connected ones are looked at now)
 ///   GET    /api/duplicates                 {drive?} files more than once on the same physical drive: all drives, or one with its files
-///   POST   /api/duplicates/job             {drive, group, from, reveal} write the job removing a group's duplicates from one folder, open it
+///   POST   /api/duplicates/job             {drive, picks: [{group, from: [position]}], reveal} write one job removing the duplicates from all the folders chosen, open it
 ///   POST   /api/finder                     {volume, path} show a file or folder in Finder
 ///   POST   /api/copies/job                 {list, reveal} write a FreeFileSync job deleting one target's files, open it
 ///   POST   /api/folders/<id>/job           {elsewhere, reveal} FreeFileSync job copying a Mac folder's missing files
@@ -1104,6 +1105,11 @@ final class API {
             return ok
         case ("POST", 3, "volumes", "checksum"):
             try checksum(r[1], action: body["action"] as? String ?? "start"); return ok
+        case ("GET", 3, "volumes", "empty"):
+            return try JSON.string(emptyFolders(r[1]))
+        case ("POST", 3, "volumes", "empty"):
+            guard let paths = body["paths"] as? [String] else { throw AppError("No folders.") }
+            return try JSON.string(cleanEmptyFolders(r[1], paths))
         case ("POST", 3, "volumes", "scan"):
             try startScan(r[1]); return ok
         case ("POST", 3, "volumes", "stop"):
@@ -1138,10 +1144,13 @@ final class API {
         case ("GET", 1, "duplicates", _):
             return try JSON.string(duplicatesView(body["drive"] as? String))
         case ("POST", 2, "duplicates", _) where r[1] == "job":
-            guard let from = body["from"] as? Int else { throw AppError("No folder chosen.") }
-            struct Out: Encodable { var file: String; var files: Int; var left: Int }
-            let j = try openDuplicatesJob(drive: body["drive"] as? String ?? "", group: body["group"] as? String ?? "", from: from, reveal: body["reveal"] as? Bool ?? false)
-            return try JSON.string(Out(file: j.file, files: j.files, left: j.left))
+            let picks = try (body["picks"] as? [[String: Any]] ?? []).map { p -> DuplicatesPick in
+                guard let g = p["group"] as? String, let f = p["from"] as? [Int] else { throw AppError("No folder chosen.") }
+                return DuplicatesPick(group: g, from: f)
+            }
+            struct Out: Encodable { var jobs: [String]; var files: Int; var left: Int }
+            let j = try openDuplicatesJob(drive: body["drive"] as? String ?? "", picks: picks, reveal: body["reveal"] as? Bool ?? false)
+            return try JSON.string(Out(jobs: j.jobs, files: j.files, left: j.left))
         case ("POST", 1, "finder", _):
             try showInFinder(body["volume"] as? String ?? "", body["path"] as? String ?? "")
             return ok

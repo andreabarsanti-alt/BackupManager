@@ -81,7 +81,7 @@ enum Kind {
 }
 
 enum Scanner {
-    static let systemNames: Set<String> = [".Spotlight-V100", ".fseventsd", ".Trashes", ".DocumentRevisions-V100", ".TemporaryItems",
+    static let systemNames: Set<String> = [".Spotlight-V100", ".fseventsd", ".Trashes", ".DocumentRevisions-V100", ".DocumentRevisions-V100-bad-1", ".TemporaryItems",
                                            ".MobileBackups", ".PKInstallSandboxManager", ".PKInstallSandboxManager-SystemSoftware",
                                            ".HFS+ Private Directory Data\r", ".journal", ".journal_info_block", ".vol",
                                            "$RECYCLE.BIN", "System Volume Information", ".apdisk", ".VolumeIcon.icns", ".com.apple.timemachine.donotpresent"]

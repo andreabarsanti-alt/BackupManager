@@ -1,7 +1,7 @@
 # Backup Manager
 
 A small macOS app that keeps a record of your backup drives: what they are, how healthy they are, what is on
-them, and whether every file has a copy. It only ever reads drives; copying and deleting are done by you, in
+them, and whether every file has a copy. It only reads drives (except for moving empty folders to the Trash when you ask); copying and deleting are done by you, in
 FreeFileSync, from jobs the app prepares.
 
 The code and releases are here. The record itself is a small text database in a private git repository of your own,
@@ -34,8 +34,8 @@ How it works inside (data files, rules, decisions): [docs/DESIGN.md](docs/DESIGN
 - **Copies**: files with one copy, two, or more than two. For the last, FreeFileSync jobs that send the extra copies to
   the Trash: from a Mac or a drive outside a complete backup, or from one of two complete backups (you choose which).
 - **Duplicates**: files that are more than once on the same physical drive (its volumes together), and the folders holding
-  them. The same file on another drive is a copy, not a duplicate. **Show in Finder** opens them, and a FreeFileSync job sends
-  the duplicates in the folder you choose to the Trash.
+  them. The same file on another drive is a copy, not a duplicate. **Show in Finder** opens them, and one FreeFileSync job sends
+  the duplicates in all the folders you choose to the Trash.
 
 FreeFileSync jobs do nothing until you review them and press Synchronize.
 

@@ -441,6 +441,8 @@ func runCLI() -> Never {
         out(Out(files: r.files.count, folders: r.folders, skipped: r.skipped, errors: r.errors, damaged: r.damaged))
         print(Scanner.lines(r.files), terminator: ""); exit(0)
     }
+    // --print-empty <folder>: its empty folders, as Volume content shows them (changes nothing).
+    if let m = opt("--print-empty") { out(EmptyFolders.find(m)); exit(0) }
     // --print-space <volume>: space used, and what a scan leaves out (records nothing).
     if let m = opt("--print-space") {
         let r = Scanner.scan(mount: m, shouldStop: { false }, progress: { _, _, _ in })
@@ -548,7 +550,7 @@ func runCLI() -> Never {
 // Files in a data folder shared by several accounts must be writable by the group; git, started by the app, follows.
 umask(0o002)
 
-if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--watch-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--print-changes", "--print-libraries", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
+if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-empty", "--print-connected", "--watch-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--print-changes", "--print-libraries", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
 
 // An unknown command-line option must not open the app by accident (Finder and `open` pass none of these).
 if let o = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--") && $0 != "--route" && $0 != "--data" }) { print("Unknown option \(o)"); exit(2) }
