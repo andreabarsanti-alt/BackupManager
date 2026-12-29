@@ -4,7 +4,8 @@ import Foundation
 /// The files Final Cut and iMovie make from the originals, in the libraries of a connected volume, and moving some of them
 /// to the Trash when the user asks. They can take hundreds of GB.
 ///   - Render files and analysis files are offered, but only when the event has originals on the drive and none is a link to
-///     a file that is not there (media left in place, on a Mac or another drive): they are made again from those.
+///     a file that is not there (media left in place, on a Mac or another drive), and every proxy or optimized file has an
+///     original of its name: they are made again from those.
 ///   - Transcoded media (proxies, optimized media) is NEVER removed, whatever is found: when an original is lost, its proxy
 ///     is the only copy of the video, and an original of the same name (IMG_0001) can be another video. `clean` has no way
 ///     to reach it: it takes only what is in `removable`.
@@ -34,16 +35,21 @@ enum Caches {
                 }
                 if caches.isEmpty { continue }
                 let o = content(dir + "/Original Media")
-                let originals = Set(o.files.map(stem))
+                // Proxies and optimized media with no original: the event cannot make its files again, so nothing of it goes. An
+                // "original" that is the proxy itself (a link or hard link to it) is none.
+                let made = content(dir + "/Transcoded Media"), own = Set(made.ids)
+                let originals = Set(zip(o.files, o.ids).filter { !own.contains($0.1) }.map { stem($0.0) })
+                let alone = made.files.filter { !originals.contains(stem($0)) }.count
                 for (k, c) in caches {
                     var keep: String?
                     if !removable.contains(k) {
-                        let n = c.files.filter { !originals.contains(stem($0)) }.count
+                        let n = alone
                         keep = "proxies and optimized media are never removed" + (n > 0 ? ": \(n) of these \(c.files.count) ha\(n == 1 ? "s" : "ve") no original in the event and may be the only copy" : "")
                     }
                     else if o.missing > 0 { keep = "\(o.missing) original\(o.missing == 1 ? " is" : "s are") not on this drive or cannot be reached" }
                     else if o.files.isEmpty { keep = "the event has no originals" }
-                    else if !o.whole || !c.whole || c.links > 0 { keep = "could not be read completely" }
+                    else if alone > 0 { keep = "\(alone) proxies or optimized files have no original in the event" }
+                    else if !o.whole || !c.whole || !made.whole || c.links > 0 { keep = "could not be read completely" }
                     out.append(Item(path: "\(lib)/\(event)/\(k)", library: (lib as NSString).lastPathComponent, event: event, kind: k, files: c.files.count, bytes: c.bytes, keep: keep))
                 }
             }
@@ -76,7 +82,7 @@ enum Caches {
 
     /// The files in a folder at any depth, by name (links that lead to a file count as files). `missing`: links that lead
     /// nowhere, or to an empty file. `whole`: everything in it could be read.
-    private struct Content { var files: [String] = []; var bytes: Int64 = 0; var links = 0; var missing = 0; var whole = true }
+    private struct Content { var files: [String] = []; var ids: [String] = []; var bytes: Int64 = 0; var links = 0; var missing = 0; var whole = true }
     private static func content(_ path: String) -> Content {
         var r = Content()
         func walk(_ dir: String) {
@@ -89,8 +95,8 @@ enum Caches {
                 case S_IFDIR: walk(p)
                 case S_IFLNK:
                     r.links += 1
-                    if stat(p, &s) == 0, s.st_mode & S_IFMT == S_IFREG, s.st_size > 0 { r.files.append(n) } else { r.missing += 1 }
-                default: r.files.append(n); r.bytes += Int64(s.st_size)
+                    if stat(p, &s) == 0, s.st_mode & S_IFMT == S_IFREG, s.st_size > 0 { r.files.append(n); r.ids.append("\(s.st_dev):\(s.st_ino)") } else { r.missing += 1 }
+                default: r.files.append(n); r.ids.append("\(s.st_dev):\(s.st_ino)"); r.bytes += Int64(s.st_size)
                 }
             }
         }

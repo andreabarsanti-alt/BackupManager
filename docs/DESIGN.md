@@ -290,7 +290,7 @@ folder is moved to the volume's Trash, after being checked again. Scans list onl
 ### Video caches
 
 `Caches.swift`. In the Final Cut and iMovie libraries of the last scan, looked at when the volume's page is shown. `Render Files` and
-`Analysis Files` of an event are offered only when it has originals and none is a link that leads nowhere. `Transcoded Media` (proxies,
+`Analysis Files` of an event are offered only when it has originals, none is a link that leads nowhere, and every proxy or optimized file has one of its name. `Transcoded Media` (proxies,
 optimized media) is never removed, only shown: it can be the last copy of a video, and a file name does not prove that an original is
 the same one. Checked again before the content of these folders goes to the Trash; refused while Final Cut or iMovie is open. Scans never
 list these files, so the scan stays right, apart from the space used.
