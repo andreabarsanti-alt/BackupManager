@@ -20,12 +20,13 @@ func runCommand(_ executable: String, _ args: [String], timeout: Double, stderr:
     let pipe = Pipe()
     p.standardOutput = pipe
     p.standardError = stderr ? pipe : FileHandle.nullDevice
-    try p.run()
     final class Box: @unchecked Sendable { var data = Data() }
-    let box = Box(), done = DispatchSemaphore(value: 0)
+    let box = Box(), exited = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in exited.signal() }   // waitUntilExit on another thread than run() can miss the end
+    try p.run()
     DispatchQueue.global().async {
         box.data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
+        exited.wait()
         done.signal()
     }
     if done.wait(timeout: .now() + timeout) == .timedOut {
