@@ -155,7 +155,7 @@ library_other: {files, bytes}}, `errors` (unreadable folders), `damaged` (≤ 20
 `damaged_count` (files named in a folder whose record cannot be read; absent when none), `added` / `removed` / `modified` {files, bytes, examples (≤ 200
 paths)} versus the previous list. A stopped scan keeps the previous list. `used_bytes`: space used on the volume; `unlisted`
 [{kind (trash | system | library), name, files, bytes, unreadable}]: where the space not listed is (until version 1.7.0; now in
-`libraries/`).
+`libraries/`). `log_point` {log, event}: the place in the volume's change log when the scan began (since 1.10.0).
 
 ### libraries/
 
@@ -237,6 +237,19 @@ for a volume missing from the last reading) says it no longer exists: `obsolete`
 files no longer count as copies (Copies, Super drive, Mac folders, Search), and damage found on it means Watch instead of At risk. A copy
 leaves its backup, and the drive's only other volume outside a backup takes its place; a primary must change role first. Undo clears
 the mark, and so does a new reading that finds the volume.
+
+### Changed since the scan
+
+`ChangeLog.swift`. macOS logs changes on each volume (`.fseventsd`, read with the FSEvents API); the log travels with the drive. A scan
+saves the log's ID and last entry before it starts. For a connected volume, `/api/changes` reads the entries after that place, ignores
+what a scan does not list (`Scanner.walks`, `Scanner.lists`: the same rules as `scan`), lists only the folders touched (with their content
+when a folder was created, moved or renamed) and compares them with the file list. So a touched file that ends up the same is no change.
+- *unchanged* needs proof that the log reaches back to the scan: same ID, and an entry at least as old as the scan's place
+  (old entries go first, and every mount adds one). Otherwise *unknown*, as when the space used differs by over 1 GB.
+- Scans before 1.10.0 have no saved place: the last entry before the scan began is asked by date, if the log goes back that far.
+- The last answers are kept per account (`~/Library/Application Support/BackupManager/changes.json`), for drives not connected; an answer
+  about an older scan is dropped. Mac folders are not checked. A reading never counts as a scan.
+- Backups, Copies and Duplicates show the volumes that are not *unchanged*, and opening a job checks again and asks first.
 
 ### Verdict
 
@@ -321,7 +334,11 @@ it. What can go:
 `Duplicates.swift`. Files that are more than once on the same **physical drive**: the active volumes of a drive are taken together,
 and so are a Mac's scanned folders (a listed folder inside another counts its files once). The same file on two drives is a copy,
 never a duplicate. Same rule as copies (`SuperTree.copyKey`), on the real paths. Per drive: the files, their extra copies beyond
-the first, the sets of folders holding the same files, and the largest 1,000 files. It only reports: there is no delete job.
+the first, the groups of folders holding the same files, and the largest 1,000 files. Groups drop the end the paths have in common
+(`Books/Sheet Music/Real Books` and `Mobile/Sheet Music/Real Books` → `Books` and `Mobile`), so one job covers a whole tree. The
+user chooses the folder to remove a group's duplicates from (*delete* job). When the job is written, each file and at least one other
+copy that stays (another file, not a hard link) must be on the drive with the scanned size and date, or the file is left out: after
+one job has run, a job for the other folder cannot remove the last copy. Two jobs opened together can: the page says to finish one first.
 
 ### FreeFileSync jobs
 
@@ -338,7 +355,7 @@ points, so they must be connected.
 | *keep* | Backups | Files only on the copy: right-only → copied to the primary, nothing else. A library is copied whole, and only if the primary has none there and none of its files are elsewhere on the primary |
 | *remove* | Backups | The alternative to *keep*: right-only → Trash of the copy. Each file is listed by name, never a folder; files inside libraries and names that cannot be filtered exactly are left out |
 | *folder* | Mac folders | Copies the files with no copy (optionally also those in a different folder) to `/Volumes/NEW DRIVE/<folder name>`, a placeholder: the user picks the drive in FreeFileSync. Only adds; a folder whose files are all missing is one filter item |
-| *delete* | Copies | Left = an empty folder (`Empty (keep empty)` beside the jobs, refused if not empty), right = the volume's mount or the Mac folder; right-only → delete to the Trash. Each file is listed by name, never a folder, so files added since the scan are not touched. Files inside libraries and names that cannot be filtered exactly are left out |
+| *delete* | Copies, Duplicates | Left = an empty folder (`Empty (keep empty)` beside the jobs, refused if not empty), right = the volume's mount or the Mac folder; right-only → delete to the Trash. Each file is listed by name, never a folder, so files added since the scan are not touched. Files inside libraries and names that cannot be filtered exactly are left out |
 
 ## 7. Working with other apps
 

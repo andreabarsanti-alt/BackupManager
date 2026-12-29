@@ -28,7 +28,10 @@ import AppKit
 ///   GET    /api/super/folder/<path…>       all scanned volumes merged by path: one folder {copies: all|1|2|3+}
 ///   GET    /api/super/search               {q, copies}: files whose path contains every word
 ///   GET    /api/copies                     {copies: 1|2|3+} files by number of copies; for 3+ what can be deleted
+///   GET    /api/changes                    {fresh?} volume → changed since its last scan, or not (connected ones are looked at now)
 ///   GET    /api/duplicates                 {drive?} files more than once on the same physical drive: all drives, or one with its files
+///   POST   /api/duplicates/job             {drive, group, from, reveal} write the job removing a group's duplicates from one folder, open it
+///   POST   /api/finder                     {volume, path} show a file or folder in Finder
 ///   POST   /api/copies/job                 {list, reveal} write a FreeFileSync job deleting one target's files, open it
 ///   POST   /api/folders/<id>/job           {elsewhere, reveal} FreeFileSync job copying a Mac folder's missing files
 ///   GET    /api/layout                     the Super drive's rules, moved folders and your own folders
@@ -56,6 +59,12 @@ final class API {
             if n == 0 { jobsLock.lock(); lastError = nil; jobsLock.unlock(); return e }
             Thread.sleep(forTimeInterval: 0.5)
         }
+    }
+
+    /// Volumes whose files are being listed now.
+    func scanningVolumes() -> Set<String> {
+        jobsLock.lock(); defer { jobsLock.unlock() }
+        return Set(jobs.values.filter { $0.type == "scan" && $0.measuring == nil }.compactMap(\.volumeUuid))
     }
 
     /// `recover`: record runs a crashed app left behind. Only the app itself does this; from the command line a
@@ -443,6 +452,10 @@ final class API {
         }.sorted { ($0.diskLabel, $0.volume.name) < ($1.diskLabel, $1.volume.name) }
     }
 
+    var changes: [String: ChangeCheck]?                         // ChangeLog.swift, under changesLock
+    var changesAt: [String: (at: Date, list: Date?)] = [:]
+    let changesLock = NSLock()
+
     private var trees: [String: (stamp: Date?, tree: FolderTree)] = [:]
     private let treeLock = NSLock()
     func tree(_ uuid: String) throws -> FolderTree {
@@ -530,6 +543,8 @@ final class API {
         let started = Date()
         setJob(key, JobView(diskId: t.owner, type: "scan", startedAt: isoNow(), detail: "Listing files…", volumeUuid: uuid))
         DispatchQueue.global(qos: .utility).async {
+            // Before listing: what changes during the scan comes after this place.
+            let point = t.device == "mac" ? nil : ChangeLog.point(mv.mount)
             let r = Scanner.scan(mount: mv.mount,
                                  shouldStop: { self.jobsLock.lock(); defer { self.jobsLock.unlock() }; return self.stopRequested.contains(key) },
                                  progress: { n, bytes, folder in self.updateJob(key) { $0.detail = "\(n) files · \(bytes) bytes · \(folder)"; $0.scanFiles = n } })
@@ -549,7 +564,7 @@ final class API {
                 if !r.damaged.isEmpty { rec.damaged = Array(r.damaged.prefix(200)); rec.damagedCount = r.damaged.count }
                 do { try self.db.saveFileList(uuid, r.files) }
                 catch { rec.status = "failed"; rec.message = "Could not save the file list: \(error.localizedDescription)" }
-                if t.device != "mac" { rec.usedBytes = Space.used(mv.mount) }
+                if t.device != "mac" { rec.usedBytes = Space.used(mv.mount); rec.logPoint = point }
             }
             // What the scan did not list: libraries' other files, and where the space is when much more is used than listed.
             // The scan is saved first: this can take minutes.
@@ -1116,8 +1131,18 @@ final class API {
             return ok
         case ("GET", 1, "copies", _):
             return try JSON.string(copiesView(body["copies"] as? String ?? "1"))
+        case ("GET", 1, "changes", _):
+            return try JSON.string(changeChecks(fresh: body["fresh"] as? Bool ?? false))
         case ("GET", 1, "duplicates", _):
             return try JSON.string(duplicatesView(body["drive"] as? String))
+        case ("POST", 2, "duplicates", _) where r[1] == "job":
+            guard let from = body["from"] as? Int else { throw AppError("No folder chosen.") }
+            struct Out: Encodable { var file: String; var files: Int; var left: Int }
+            let j = try openDuplicatesJob(drive: body["drive"] as? String ?? "", group: body["group"] as? String ?? "", from: from, reveal: body["reveal"] as? Bool ?? false)
+            return try JSON.string(Out(file: j.file, files: j.files, left: j.left))
+        case ("POST", 1, "finder", _):
+            try showInFinder(body["volume"] as? String ?? "", body["path"] as? String ?? "")
+            return ok
         case ("POST", 2, "copies", _) where r[1] == "job":
             return try JSON.string(["file": try openDeleteJob(body["list"] as? String ?? "", reveal: body["reveal"] as? Bool ?? false)])
         case ("GET", 1, "backups", _):

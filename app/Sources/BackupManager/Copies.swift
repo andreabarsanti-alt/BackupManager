@@ -93,10 +93,7 @@ extension API {
         func file(_ m: SuperTree.Multi) -> CopiesView.File {
             .init(path: m.locs[0].path, size: m.size, mtime: m.mtime, places: Set(m.locs.map { label($0.volume) }).sorted())
         }
-        // Hidden files usually belong to something else (.git, settings): never suggested.
-        func deletable(_ p: String) -> Bool {
-            FreeFileSync.library(p) == nil && FreeFileSync.item(p).exact && !p.split(separator: "/").contains { $0.hasPrefix(".") }
-        }
+        let deletable = FreeFileSync.deletable
         for m in t.multi {
             let held = Set(m.locs.map(\.volume))
             let complete = backups.filter { b in held.contains(b.primary) && b.copies.allSatisfy(held.contains) }
@@ -180,13 +177,19 @@ extension API {
         let job = SyncJob(kind: "delete", title: "Delete from \(label)", intent: "\(files.count) files that have 3 or more copies: \(why). Review the list, then Synchronize: they go to the Trash.",
                           effects: [], files: files.count, bytes: files.reduce(0) { $0 + $1.size }, places: [],
                           include: files.map { FreeFileSync.item($0.path).text }.sorted())
+        return try writeDeleteJob(job, root: root, name: "Delete from \(label)", reveal: reveal)
+    }
+
+    /// Write a *delete* job for a volume or Mac folder (an empty folder on the left) and open it, or show it in Finder.
+    func writeDeleteJob(_ job: SyncJob, root: String, name: String, reveal: Bool) throws -> String {
+        guard FileManager.default.fileExists(atPath: FreeFileSync.app) else { throw AppError("FreeFileSync is not in Applications.") }
         let dir = jobsDir.deletingLastPathComponent().appendingPathComponent("freefilesync")
         let empty = dir.appendingPathComponent("Empty (keep empty)")
         try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
         guard (try FileManager.default.contentsOfDirectory(atPath: empty.path)).filter({ $0 != ".DS_Store" }).isEmpty else {
             throw AppError("\(empty.path) must stay empty (it is the left side of delete jobs): empty it first.")
         }
-        let name = "Delete from \(label)".map { "/:".contains($0) ? "-" : $0 }
+        let name = name.map { "/:".contains($0) ? "-" : $0 }
         let url = dir.appendingPathComponent(String(name) + ".ffs_gui")
         try Data(FreeFileSync.xml(job, left: empty.path, right: root).utf8).write(to: url, options: .atomic)
         DispatchQueue.main.async {

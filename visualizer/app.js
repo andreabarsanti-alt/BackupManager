@@ -9,6 +9,7 @@ async function api(method, path, body) {
 let UPDATE = null;   // checked once per launch: { current, latest, newer, url, notes }
 let D = null, GIT = null, CONTENT = [], FOLDERS = [], ERR = "", BUSY = "", POLL = null;
 let VIEW = {};
+let CHANGES = {};   // volume → changed since its last scan, or not (/api/changes)
 let SUPER_FILTER = "all";
 let ARRANGE = false, MOVING = null;
 const EXPANDED = new Set();
@@ -220,12 +221,19 @@ async function load() {
   try {
     const got = await Promise.all([api("GET", "/api/drives"), api("GET", "/api/git").catch(() => null), api("GET", "/api/content").catch(() => []), api("GET", "/api/folders").catch(() => [])]);
     if (n !== LOADS) return;
-    [D, GIT, CONTENT, FOLDERS] = got; ERR = D.last_error || ""; VIEW = {};
+    [D, GIT, CONTENT, FOLDERS] = got; ERR = D.last_error || ""; VIEW = {}; loadChanges();
   } catch (e) { if (n !== LOADS) return; ERR = e.message; }
   clearTimeout(POLL);
   if (D?.jobs?.length) POLL = setTimeout(load, 2000);   // follow running checks
   else if (D?.not_responding?.length) POLL = setTimeout(load, 30000);   // clear the notice once it no longer holds
   render();
+}
+/// Asked for apart: it can take seconds, and the page does not wait for it.
+async function loadChanges(fresh = false) {
+  const got = await api("GET", "/api/changes", { fresh }).catch(() => null);
+  if (!got || JSON.stringify(got) === JSON.stringify(CHANGES)) return;
+  CHANGES = got;
+  if (!["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) render();   // not while typing
 }
 window.onDrivesChanged = load;
 // Check for a newer release once at launch (git tags on the repository), quietly.
@@ -262,17 +270,32 @@ const ACTIONS = {
   scanStop: b => act("Stopping", () => api("POST", `/api/volumes/${b.uuid}/stop`)),
   go: b => { location.hash = b.href; },
   deleteJob: async b => {
+    if (!await scansHold()) return render();
     BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
     try { await api("POST", "/api/copies/job", { list: b.list, reveal: !!b.reveal }); ERR = ""; } catch (e) { ERR = e.message; }
     BUSY = ""; render();
   },
+  duplicatesJob: async b => {
+    if (!await scansHold(CONTENT.filter(c => c.volume.disk_id === b.drive).map(c => c.volume.uuid))) return render();
+    BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
+    let left = 0;
+    try { left = (await api("POST", "/api/duplicates/job", { drive: b.drive, group: b.group, from: +b.from, reveal: !!b.reveal })).left; ERR = ""; } catch (e) { ERR = e.message; }
+    BUSY = ""; render();
+    if (left) alert(`${num(left)} file${left === 1 ? " was" : "s were"} left out of the job: they, or their other copies, are not on the drive as in the last scan. Rescan it to see where things are.`);
+  },
+  finder: async b => {
+    try { await api("POST", "/api/finder", { volume: b.volume, path: b.path }); ERR = ""; } catch (e) { ERR = e.message; }
+    render();
+  },
   folderJob: async b => {
+    if (!await scansHold()) return render();
     BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
     try { await api("POST", `/api/folders/${encodeURIComponent(b.id)}/job`, { elsewhere: !!b.elsewhere, reveal: !!b.reveal }); ERR = ""; } catch (e) { ERR = e.message; }
     BUSY = ""; render();
   },
   syncJob: async b => {
     // No full reload afterwards: opening a job changes nothing here.
+    if (!await scansHold(b.volumes.split(" "))) return render();
     BUSY = b.reveal ? "Writing the job" : "Opening FreeFileSync"; render();
     try { await api("POST", b.url, { kind: b.kind, reveal: !!b.reveal }); ERR = ""; } catch (e) { ERR = e.message; }
     BUSY = ""; render();
@@ -384,6 +407,29 @@ document.addEventListener("submit", e => {
   if (f.dataset.form === "symptom") act("Saving", () => api("POST", `/api/disks/${id}/symptoms`, body));
 });
 const btn = (label, data, cls = "") => `<button class="${cls}" ${Object.entries(data).map(([k, v]) => `data-${k}="${esc(v)}"`).join(" ")} ${BUSY ? "disabled" : ""}>${esc(label)}</button>`;
+
+// ---------- changed since the scan ----------
+const labelOf = uuid => D?.volume_labels?.[uuid] || uuid;
+function changePill(uuid) {
+  const c = CHANGES[uuid];
+  return !c ? "" : c.state === "unchanged" ? pill("ok", "unchanged since the scan") : c.state === "changed" ? pill("warn", "changed since the scan") : pill("", "can't tell if changed: rescan");
+}
+const changeCounts = c => [[c.added, "added"], [c.removed, "removed"], [c.modified, "modified"]].filter(([n]) => n).map(([n, t]) => `${num(n)} ${t}`).join(", ");
+/// Of these volumes (all when not given), the ones whose scan may no longer be right.
+const staleVolumes = uuids => Object.keys(CHANGES).filter(u => CHANGES[u].state !== "unchanged" && (!uuids || uuids.includes(u))).sort((a, b) => labelOf(a).localeCompare(labelOf(b)));
+function changesNote(uuids) {
+  const l = staleVolumes(uuids);
+  if (!l.length) return "";
+  return `<div class="card" style="margin:12px 0"><b>Rescan first: this page uses the last scans</b><table style="margin-top:6px">${l.map(u => { const c = CHANGES[u], here = CONTENT.find(x => x.volume.uuid === u)?.mount;
+    return `<tr><td><a href="#/content/${esc(u)}"><b>${esc(labelOf(u))}</b></a> <span class="${c.state === "changed" ? "warnt" : "sub"}">${c.state === "changed" ? `changed since its scan of ${day(c.scanned_at)}: ${changeCounts(c)}` : `can't tell if it changed since its scan of ${day(c.scanned_at)}`}</span></td>
+      <td class="r">${scanJob(u) ? `<span class="sub">scanning…</span>` : here ? btn("Rescan", { act: "scan", uuid: u }) : `<span class="sub">connect it to rescan</span>`}</td></tr>`; }).join("")}</table></div>`;
+}
+/// Before a job is opened: look at the connected drives again and ask when a scan may be out of date.
+async function scansHold(uuids) {
+  await loadChanges(true);
+  const l = staleVolumes(uuids);
+  return !l.length || confirm(`Rescan first?\n\n${l.map(u => `${labelOf(u)}: ${CHANGES[u].state === "changed" ? "changed since its last scan (" + changeCounts(CHANGES[u]) + ")" : "can't tell if it changed since its last scan"}`).join("\n")}\n\nThe job is made from the last scans and may miss files or list wrong ones. Press Cancel to rescan first, or OK to open the job anyway.`);
+}
 
 // ---------- page ----------
 function header(tab) {
@@ -861,7 +907,7 @@ function contentList() {
   const row = (c, role) => {
     const s = c.last_scan, job = scanJob(c.volume.uuid), uuid = c.volume.uuid;
     return `<tr ${s ? `class="link" data-href="#/content/${uuid}"` : ""}>
-      <td style="padding-left:20px"><b>${esc(volName(c))}</b>${role ? ` <span class="sub">${role}</span>` : ""}${c.mount ? ` ${pill("ok", "connected")}` : ""}</td>
+      <td style="padding-left:20px"><b>${esc(volName(c))}</b>${role ? ` <span class="sub">${role}</span>` : ""}${c.mount ? ` ${pill("ok", "connected")}` : ""}${s && !job ? ` ${changePill(uuid)}${!c.mount && CHANGES[uuid] ? ` <span class="sub">when last connected, ${day(CHANGES[uuid].checked_at)}</span>` : ""}` : ""}</td>
       <td class="r num">${s ? num(s.files) : "–"}</td><td class="r num">${s ? bytes(s.bytes) : "–"}</td>
       <td>${s ? kbar(Object.fromEntries(Object.entries(s.by_kind).map(([k, t]) => [k, t.bytes]))) : ""}</td>
       <td class="sub">${s ? `${day(s.scanned_at)}${s.status !== "complete" ? " · " + esc(s.status) : ""}<br>${changeText(s)}` : "never scanned"}</td>
@@ -887,6 +933,10 @@ function contentList() {
     Hidden files are listed too; macOS system files and FreeFileSync's own are only counted. Each scan is committed, so git keeps what changed.</p>`;
 }
 
+const sinceScan = (c, here) => `${changePill(Object.keys(CHANGES).find(u => CHANGES[u] === c))} <span class="sub">${here ? "checked" : "when last connected,"} ${when(c.checked_at)}</span>${
+  c.state === "changed" ? `<details open><summary>${changeCounts(c)}</summary><pre>${esc(c.folders.map(f => f || "(top of the drive)").join("\n"))}${c.folder_count > c.folders.length ? `\n… ${num(c.folder_count)} folders` : ""}</pre></details>`
+  : c.state === "unknown" ? `<div class="sub">${esc(c.reason || "")}</div>` : ""}`;
+
 function volumePage(c, path) {
   const uuid = c.volume.uuid, s = c.last_scan, job = scanJob(uuid);
   const v = s ? fetchView("folder:" + uuid + ":" + path, `/api/volumes/${uuid}/folder/${segs(path)}`) : null;
@@ -898,6 +948,7 @@ function volumePage(c, path) {
   const top = !path && s ? `<div class="cols">
       <div class="card"><div class="lbl">Last scan</div><dl>
         <dt>Scanned</dt><dd>${when(s.scanned_at)} · ${dur(s.duration_s)}${s.status !== "complete" ? " · " + pill("warn", s.status) : ""}</dd>
+        ${CHANGES[uuid] ? `<dt>Since then</dt><dd>${sinceScan(CHANGES[uuid], c.mount)}</dd>` : ""}
         <dt>Files</dt><dd>${num(s.files)} in ${num(s.folders)} folders · ${bytes(s.bytes)}</dd>
         <dt>Not listed</dt><dd>${skipTxt || "nothing"}</dd>
         ${c.space ? `<dt>Space used</dt><dd>${bytes(c.space.used)}${c.space.large ? ` · <span class="warnt">${bytes(c.space.gap)} not listed</span>` : ""}</dd>` : ""}
@@ -982,7 +1033,7 @@ function backupsPage(h) {
   const B = fetchView("backups", "/api/backups");
   const parts = h.replace(/^#\//, "").split("/");
   if (parts.length >= 3) return loadingOr(B, b => compareView(b, decodeURIComponent(parts[1]), decodeURIComponent(parts[2])));
-  return loadingOr(B, b => {
+  return changesNote(Object.values(D?.backups || {}).flatMap(b => [b.primary, ...b.copies])) + loadingOr(B, b => {
     const cards = b.backups.map(x => `<div class="card" style="margin-bottom:12px"><div class="hd">
         <form data-form="rename" data-id="${esc(x.backup.id)}" class="btns" style="margin:0;flex:1"><input type="text" name="name" value="${esc(x.backup.name)}" style="font-size:16px;font-weight:600;max-width:360px" aria-label="Backup name"><button ${BUSY ? "disabled" : ""}>Rename</button></form>
         ${btn("Remove", { act: "backupDel", id: x.backup.id, name: x.backup.name }, "danger")}</div>
@@ -1037,7 +1088,7 @@ function syncJobs(id, copy, m) {
       const head = choice && !["keep", "remove"].includes(v.jobs[n - 1]?.kind) ? `<h3>Files only on the copy: keep or remove</h3>
         <p class="sub">Use the job that fits. To keep some and remove others, open one and exclude the rows you do not want in FreeFileSync; then rescan and use the other for the rest.</p>` : "";
       const tight = before != null && j.bytes > before * 0.9;
-      const go = (label, reveal, cls) => btn(label, { act: "syncJob", url, kind: j.kind, reveal }, cls).replace("<button", v.blocked ? "<button disabled" : "<button");
+      const go = (label, reveal, cls) => btn(label, { act: "syncJob", url, kind: j.kind, reveal, volumes: `${id} ${copy}` }, cls).replace("<button", v.blocked ? "<button disabled" : "<button");
       return `${head}<div class="card" style="margin-bottom:12px"><div class="hd"><b>${choice ? "" : `${n + 1}. `}${esc(j.title)}</b><span class="num">${num(j.files)} files · ${bytes(j.bytes)}</span></div>
         <p style="margin:6px 0">${esc(j.intent)}</p>
         <ul class="reasons">${j.effects.map(x => `<li>${esc(x)}</li>`).join("")}${j.warnings.map(x => `<li class="warnt">${esc(x)}</li>`).join("")}
@@ -1053,6 +1104,7 @@ function compareView(b, id, copy) {
   return `<p class="sub"><a href="#/backups">← Backups</a></p>
     <h2 style="margin:6px 0">${esc(x.backup.name)}</h2>
     <div class="sub">${esc(x.primary.label)} (scanned ${day(x.primary.scanned)}) → ${esc(c.volume.label)} (scanned ${day(c.volume.scanned)})</div>
+    ${changesNote([id, copy])}
     ${loadingOr(m, m => { const v = copyVerdict(m);
       if (m.content_differs) m.content_differs.files = m.content_differs.files || 0;
       const catsAll = [["content_differs", "Same name, size, date but different content", "bad"]];
@@ -1275,7 +1327,7 @@ function copiesPage(h) {
     btn(`${names[b.copies]} · ${num(b.files)} · ${bytes(b.bytes)}`, { act: "go", href: "#/copies/" + encodeURIComponent(b.copies) }, b.copies === filter ? (b.copies === "1" ? "danger primary" : "primary") : "")).join("")}</div>` : "";
   const fileTable = list => `<div class="tw"><table><tr><th>File</th><th class="r">Size</th><th>Date</th><th>On</th></tr>${list.map(f => `<tr><td>${esc(f.path)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td><td class="sub">${f.places.map(esc).join(" · ")}</td></tr>`).join("")}</table></div>`;
   const rowsTable = (head, rows) => `<div class="tw"><table><tr><th>${head}</th><th class="r">Files</th><th class="r">Size</th></tr>${rows.map(r => `<tr><td>${esc(r.name || "(top level)")}</td><td class="r num">${num(r.files)}</td><td class="r num">${bytes(r.bytes)}</td></tr>`).join("")}</table></div>`;
-  return `${bar}${loadingOr(v, v => `
+  return `${bar}${changesNote()}${loadingOr(v, v => `
     <p class="sub">Each file once: copies are the different drives holding it (same file name, in a folder with the same name, same size and date, on the drives themselves). A Mac counts as one drive. From the last scans: rescan before acting.</p>
     ${filter === "1" ? `<p class="badt">These files exist on one drive only: losing that drive loses them.</p>` : filter === "2" ? `<p class="sub">Two copies: the usual backup (a primary and its copy), or a Mac folder and one drive.</p>` : ""}
     ${v.plan ? copiesPlan(v.plan) : ""}
@@ -1304,23 +1356,33 @@ function copiesPage(h) {
 // ---------- duplicates ----------
 function duplicatesPage(h) {
   const id = h.split("/")[2] ? decodeURIComponent(h.split("/")[2]) : "";
-  const places = list => list.map(p => `<div>${esc(p || "(top of the drive)")}</div>`).join("");
-  if (!id) return loadingOr(fetchView("duplicates", "/api/duplicates"), v => `
+  if (!id) return changesNote() + loadingOr(fetchView("duplicates", "/api/duplicates"), v => `
     <p class="sub">Files that are more than once on the <b>same physical drive</b> (all its volumes together; a Mac counts as one drive). The same file on another drive is a copy, not a duplicate.
       Same file = same name, in a folder with the same name, same size and date. From the last scans.</p>
     <div class="tw"><table><tr><th>Drive</th><th class="r">Files duplicated</th><th class="r">Extra copies</th><th class="r">Space they take</th></tr>${v.drives.map(d => d.files
       ? `<tr class="link" data-href="#/duplicates/${encodeURIComponent(d.id)}"><td><b>${esc(d.label)}</b></td><td class="r num">${num(d.files)}</td><td class="r num">${num(d.extra.files)}</td><td class="r num">${bytes(d.extra.bytes)}</td></tr>`
       : `<tr><td>${esc(d.label)}</td><td class="r sub">none</td><td></td><td></td></tr>`).join("")}</table></div>`);
-  return `<p class="sub"><a href="#/duplicates">← Duplicates</a></p>${loadingOr(fetchView("duplicates:" + id, "/api/duplicates", { drive: id }), v => `
-    <h2 style="margin:6px 0">${esc(v.drive.label)}</h2>
+  const show = p => btn("Show in Finder", { act: "finder", volume: p.volume, path: p.path }, "mini");
+  const name = p => esc(p.shown || "(top of the drive)");
+  return `<p class="sub"><a href="#/duplicates">← Duplicates</a></p>${changesNote(CONTENT.filter(c => c.volume.disk_id === id).map(c => c.volume.uuid))}${loadingOr(fetchView("duplicates:" + id, "/api/duplicates", { drive: id }), v => {
+    const row = (g, f, i) => {
+      const job = (t, reveal, cls) => btn(t, { act: "duplicatesJob", drive: id, group: g.id, from: i, reveal }, cls);
+      return `<tr><td>${name(f.place)}</td><td class="r"><div class="btns" style="justify-content:flex-end;margin:0">${f.here ? btn("Show in Finder", { act: "finder", volume: f.place.volume, path: f.place.path }) : ""}${
+        !f.removable.files ? `<span class="sub">inside a library, hidden, or a name FreeFileSync cannot filter exactly: no job</span>`
+        : !f.here ? `<span class="sub">${esc(f.note || "")}</span>`
+        : job(`Remove ${num(f.removable.files)} from here`, "", "primary") + job("Show job file", "1")}</div></td></tr>`;
+    };
+    return `<h2 style="margin:6px 0">${esc(v.drive.label)}</h2>
     ${!v.drive.files ? `<p class="sub">No file is on this drive more than once.</p>` : `
     <p><b>${num(v.drive.files)} file${v.drive.files === 1 ? "" : "s"}</b> on this drive more than once. The extra copies: ${tallyTxt(v.drive.extra)}.</p>
     <h2>Folders with the same files${v.groups_total > v.groups.length ? ` <span class="sub" style="font-weight:400">· first ${num(v.groups.length)} of ${num(v.groups_total)}</span>` : ""}</h2>
-    <div class="tw"><table><tr><th>Folders</th><th class="r">Files duplicated</th><th class="r">Space of the extra copies</th></tr>${v.groups.map(g =>
-      `<tr><td>${places(g.folders)}</td><td class="r num">${num(g.files)}</td><td class="r num">${bytes(g.extra.bytes)}</td></tr>`).join("")}</table></div>
+    <p class="sub"><b>Choose the folder to remove the duplicates from</b>; the other keeps them. The button opens a FreeFileSync job listing only those files. <b>Nothing is deleted until you review it there and press Synchronize</b>; they go to the Trash.
+      Finish one job of a group before opening another: a file whose other copy is already gone is then left out. Matched by name, size and date, not by content. If the drive has a backup, do the same there. Rescan after.</p>
+    ${v.groups.map(g => `<div class="card" style="margin-bottom:12px"><div class="hd"><b>${num(g.files)} file${g.files === 1 ? "" : "s"} in ${g.folders.length} places</b><span class="num">${bytes(g.extra.bytes)} extra</span></div>
+      <table>${g.folders.map((f, i) => row(g, f, i)).join("")}</table></div>`).join("")}
     ${fold("dup:" + id + ":files", `Files${v.drive.files > v.list.length ? ` <span class="sub" style="font-weight:400">· largest ${num(v.list.length)} of ${num(v.drive.files)}</span>` : ""}`,
       `<div class="tw"><table><tr><th>File</th><th class="r">Size</th><th>Date</th><th>Where</th></tr>${v.list.map(f =>
-        `<tr><td>${esc(f.name)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td><td class="sub">${places(f.places)}</td></tr>`).join("")}</table></div>`)}`}`)}`;
+        `<tr><td>${esc(f.name)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td><td class="sub">${f.places.map(p => `<div>${name(p)} ${show(p)}</div>`).join("")}</td></tr>`).join("")}</table></div>`)}`}`; })}`;
 }
 
 // ---------- help ----------
@@ -1340,9 +1402,10 @@ function helpPage() {
       "<b>Health</b>: a verdict per drive (Healthy / Watch / At risk) and the checks you start: filesystem check, speed test, surface read.",
       "<b>Backups</b>: a primary volume and its copies, compared file by file.",
       "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan.",
+      "<b>Changed since the scan?</b> When a drive is connected, the app checks if its files changed after the last scan, and says so wherever a scan is used.",
       "<b>Mac folders</b>: folders on a Mac that need backing up, and which of their files have no copy on a drive yet.",
       "<b>Copies</b>: files with one copy, two, or more than two; for more than two, FreeFileSync jobs to delete the extra copies (from a Mac, from a drive outside the backup, or from one of two backups).",
-      "<b>Duplicates</b>: files that are more than once on the same physical drive, and the folders holding them.",
+      "<b>Duplicates</b>: files that are more than once on the same physical drive, and the folders holding them; Show in Finder, and FreeFileSync jobs to remove them from the folder you choose.",
       "<b>Super drive</b>: everything together, sorted by type (audio, books, photos, videos…), with the number of copies of each file."])}`)}
     ${sec("accounts", "Other accounts on this Mac", `<p>The app in <b>Applications</b> serves every account, and all accounts can use <b>one data folder</b>:
       ${code("/Users/Shared/BackupManagerData")}. What one account does, the other sees (press ⌘R to refresh).</p>${ol([
@@ -1396,7 +1459,8 @@ function helpPage() {
       "<b>Mac folders</b>: a file is backed up when a drive has it by the same rule; the folder's own name counts as the parent of its top-level files (a folder “Trip” matches PHOTOS/Trip on a drive). The same name, size and date in a folder with another name is shown as <b>in a different folder</b>, not as backed up; a renamed file is never a copy.",
       "<b>Backups</b>: a copy is compared path by path with its primary: identical, missing, different (size or date), moved (same name, size and date elsewhere), only on the copy.",
       "<b>Copies tab</b>: each file counted once. A backup is <b>complete</b> for a file when its primary and copy both hold it. With one, the file's copies on a Mac or on drives outside it can go; with two, you choose the backup to remove it from. Jobs list each file by name (never a whole folder), skip files inside libraries, and send them to the Trash.",
-      "<b>Duplicates tab</b>: only files that are more than once on the same physical drive, by the same rule (name, name of the folder they are in, size, date). Volumes on one drive count together. It only shows them.",
+      "<b>Changed since the scan</b>: macOS keeps a log of changes on each drive, also when another Mac makes them. The app reads what came after the scan and looks only at those folders. It says <b>can't tell</b> when the log was reset or no longer goes back to the scan, or the space used differs by more than 1 GB. Changes made by Windows or Linux may be missed; what apps change inside libraries, apart from the originals, is not looked at. Mac folders are not checked. A <b>Read</b> does not count as a scan.",
+      "<b>Duplicates tab</b>: only files that are more than once on the same physical drive, by the same rule (name, name of the folder they are in, size, date). Volumes on one drive count together. You choose the folder to remove them from; the job lists only files whose other copy is still on the drive when it is written, and sends them to the Trash. Files inside libraries are never listed.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
       "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed, and the rest is counted after the scan is saved, so an incomplete library on a copy is reported (previews, renders and caches the apps make again do not count); hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;

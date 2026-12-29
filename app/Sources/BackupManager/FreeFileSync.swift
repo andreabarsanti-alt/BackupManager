@@ -8,7 +8,7 @@ import Foundation
 ///   moved    same name, size and date in another folder: copied to the primary's place, old place to the Trash
 ///   keep     only on the copy: copied to the primary; deletes nothing    } the user picks
 ///   remove   only on the copy: to the Trash of the copy                  } one of the two
-///   delete   (Copies tab) files with enough copies elsewhere: an empty folder on the left, so they go to the Trash
+///   delete   (Copies, Duplicates) files with enough copies elsewhere: an empty folder on the left, so they go to the Trash
 
 /// Complete lists behind a Comparison (which keeps only examples).
 struct SyncLists {
@@ -86,6 +86,12 @@ enum FreeFileSync {
         guard let i = parts.dropLast().firstIndex(where: { p in
             p.lastIndex(of: ".").map { Scanner.libraryExtensions.contains(p[p.index(after: $0)...].lowercased()) } ?? false }) else { return nil }
         return parts[0...i].joined(separator: "/")
+    }
+
+    /// Whether a delete job may name this file: not inside a library, a name the filter takes exactly, and not hidden
+    /// (hidden files usually belong to something else: .git, settings).
+    static func deletable(_ p: String) -> Bool {
+        library(p) == nil && item(p).exact && !p.split(separator: "/").contains { $0.hasPrefix(".") }
     }
 
     static func places(_ files: [FileEntry]) -> [SyncJob.Place] {

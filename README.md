@@ -22,6 +22,8 @@ How it works inside (data files, rules, decisions): [docs/DESIGN.md](docs/DESIGN
   Previews, renders and caches that Lightroom, Photos, Final Cut and iMovie make again are not needed on a copy.
 - **Volume content**: scan a connected volume (every file with size and date; in photo and video libraries only the
   originals; hidden files included, system files only counted), browse its folders, search all volumes, see what changed per scan.
+  When a drive is connected, the app tells whether its files changed after its last scan (from the change log macOS keeps on
+  the drive), and the other tabs ask for a rescan when they would use a scan that is out of date.
 - **Mac folders**: folders on a Mac that need backing up. Each shows how many files have no copy on any drive yet, and
   which are on a drive only in a folder with a different name; a FreeFileSync job copies the missing ones to a drive you
   choose. Removing a folder from the list never touches the folder itself.
@@ -32,7 +34,8 @@ How it works inside (data files, rules, decisions): [docs/DESIGN.md](docs/DESIGN
 - **Copies**: files with one copy, two, or more than two. For the last, FreeFileSync jobs that send the extra copies to
   the Trash: from a Mac or a drive outside a complete backup, or from one of two complete backups (you choose which).
 - **Duplicates**: files that are more than once on the same physical drive (its volumes together), and the folders holding
-  them. The same file on another drive is a copy, not a duplicate.
+  them. The same file on another drive is a copy, not a duplicate. **Show in Finder** opens them, and a FreeFileSync job sends
+  the duplicates in the folder you choose to the Trash.
 
 FreeFileSync jobs do nothing until you review them and press Synchronize.
 

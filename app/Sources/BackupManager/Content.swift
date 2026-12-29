@@ -56,6 +56,7 @@ struct ScanRecord: Codable {
     var removed: ChangeSet?
     var modified: ChangeSet?
     var usedBytes: Int64?         // space used on the volume when it was scanned
+    var logPoint: LogPoint?       // the place in the volume's change log when the scan began (ChangeLog.swift)
     var damaged: [String]?        // files (at most 200) whose name is in a folder but whose record cannot be read: filesystem damage
     var damagedCount: Int?
     var unlisted: [UnlistedPlace]?   // the same, in scans until version 1.7.0; now in LibraryRecord

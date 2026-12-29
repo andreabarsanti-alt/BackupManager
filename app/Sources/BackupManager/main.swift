@@ -438,6 +438,13 @@ func runCLI() -> Never {
         out(Out(used: Space.used(m), listed: r.files.reduce(0) { $0 + $1.size }, places: Space.measure(m, r.unwalked, shouldStop: { false }, progress: { _, _ in }), errors: r.errors))
         exit(0)
     }
+    // --print-changes <volume> <scan output> [<log> <entry>]: changes since a saved place; without one, prints the place now (test aid).
+    if let i = args.firstIndex(of: "--print-changes"), i + 1 < args.count {
+        guard i + 4 < args.count else { out(ChangeLog.point(args[i + 1])); exit(0) }
+        let files = ((try? String(contentsOfFile: args[i + 2], encoding: .utf8)) ?? "").split(separator: "\n").compactMap { l -> FileEntry? in
+            let c = l.components(separatedBy: "\t"); return c.count == 3 && Int64(c[1]) != nil ? FileEntry(path: c[0], size: Int64(c[1])!, mtime: Int64(c[2]) ?? 0) : nil }
+        out(ChangeLog.check(args[i + 1], scannedAt: "", since: LogPoint(log: args[i + 3], event: args[i + 4]), used: nil) { FolderTree(files) }); exit(0)
+    }
     // --print-libraries <primary folder> <copy folder>: their libraries compared, apart from the originals (records nothing).
     if let i = args.firstIndex(of: "--print-libraries"), i + 2 < args.count {
         func totals(_ m: String) -> [LibraryTotal] {
@@ -530,7 +537,7 @@ func runCLI() -> Never {
 // Files in a data folder shared by several accounts must be writable by the group; git, started by the app, follows.
 umask(0o002)
 
-if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--watch-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--print-libraries", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
+if ["--test-share", "--test-present", "--print-ffs", "--test-timeout", "--print-checksums", "--print-scan", "--print-connected", "--watch-connected", "--print-disk", "--read", "--read-all", "--print-drives", "--print-super", "--print-space", "--print-changes", "--print-libraries", "--api"].contains(where: CommandLine.arguments.contains) { runCLI() }
 
 // An unknown command-line option must not open the app by accident (Finder and `open` pass none of these).
 if let o = CommandLine.arguments.dropFirst().first(where: { $0.hasPrefix("--") && $0 != "--route" }) { print("Unknown option \(o)"); exit(2) }
