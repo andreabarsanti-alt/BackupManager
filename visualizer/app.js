@@ -522,7 +522,13 @@ function changesNote(uuids) {
 }
 /// Before a job is opened: look at the connected drives again and ask when a scan may be out of date.
 async function scansHold(uuids) {
-  await loadChanges(true);
+  // A busy drive (its Trash being emptied, just connected) can take a minute to answer: say so, and do not wait that long.
+  BUSY = "Checking whether the drives changed since their scans"; render();
+  let timer;
+  const late = await Promise.race([loadChanges(true).then(() => false), new Promise(r => { timer = setTimeout(() => r(true), 15000); })]);
+  clearTimeout(timer);
+  BUSY = ""; render();
+  if (late) return confirm("A drive is busy\n\nIt has not told yet whether its files changed since the last scan. This happens while a Trash is being emptied, or just after connecting a drive.\n\nPress Cancel and try again in a few minutes, or OK to open the job from the last scans anyway: it may miss files or list wrong ones.");
   const l = staleVolumes(uuids);
   return !l.length || confirm(`Rescan first?\n\n${l.map(u => `${labelOf(u)}: ${CHANGES[u].state === "changed" ? "changed since its last scan (" + changeCounts(CHANGES[u]) + ")" : "can't tell if it changed since its last scan"}`).join("\n")}\n\nThe job is made from the last scans and may miss files or list wrong ones. Press Cancel to rescan first, or OK to open the job anyway.`);
 }
