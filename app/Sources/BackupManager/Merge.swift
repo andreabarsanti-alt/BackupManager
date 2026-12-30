@@ -38,6 +38,12 @@ enum DataMerge {
             return newer ? s.theirs : s.ours
         }
         if path.hasSuffix(".tsv"), parts.count == 3, parts[0] == "data", parts[1] == "checksums" { return checksums(s) }
+        // A move: its files are fixed when it starts (a side that left some out has fewer); what the check read, as for checksums.
+        if path.hasSuffix(".tsv"), parts.count == 4, parts[0] == "data", parts[1] == "moves" {
+            guard let o = s.ours, let t = s.theirs else { return nil }
+            if name == "files.tsv" { return o.utf8.count <= t.utf8.count ? o : t }
+            return checksums(s)
+        }
         throw AppError("\(path): don't know how to combine this file.")
     }
 

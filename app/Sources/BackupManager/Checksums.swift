@@ -55,8 +55,10 @@ struct ChecksumState: Codable {
 extension Database {
     private var checksumsDir: URL { dir.appendingPathComponent("checksums") }
 
-    func checksums(_ uuid: String) -> [String: ChecksumEntry] {
-        guard let text = try? String(contentsOf: checksumsDir.appendingPathComponent("\(uuid).tsv"), encoding: .utf8) else { return [:] }
+    func checksums(_ uuid: String) -> [String: ChecksumEntry] { Self.sums(checksumsDir.appendingPathComponent("\(uuid).tsv")) }
+
+    static func sums(_ url: URL) -> [String: ChecksumEntry] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
         var out: [String: ChecksumEntry] = [:]
         for line in text.split(separator: "\n").dropFirst() {
             let c = line.split(separator: "\t", omittingEmptySubsequences: false)
@@ -70,11 +72,15 @@ extension Database {
     func saveChecksums(_ uuid: String, _ entries: [String: ChecksumEntry]) throws {
         lock.lock(); defer { lock.unlock() }
         try FileManager.default.createDirectory(at: checksumsDir, withIntermediateDirectories: true)
+        try Self.saveSums(entries, checksumsDir.appendingPathComponent("\(uuid).tsv"))
+    }
+
+    static func saveSums(_ entries: [String: ChecksumEntry], _ url: URL) throws {
         var s = "path\tsize\tmtime\tsha256\tchecked\n"
         for e in entries.values.sorted(by: { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }) {
             s += "\(Scanner.escape(e.path))\t\(e.size)\t\(e.mtime)\t\(e.sha256)\t\(e.checked)\n"
         }
-        try Data(s.utf8).write(to: checksumsDir.appendingPathComponent("\(uuid).tsv"), options: .atomic)
+        try Data(s.utf8).write(to: url, options: .atomic)
     }
 
     func checksumStamp(_ uuid: String) -> Double {

@@ -13,6 +13,13 @@ let CHANGES = {};   // volume → changed since its last scan, or not (/api/chan
 let EMPTY = {};     // connected volume → { at, list }: its empty folders (/api/volumes/<uuid>/empty)
 let CACHES = {};    // connected volume → { at, list }: caches in its video libraries (/api/volumes/<uuid>/caches)
 let DUP_PICKS = {};   // drive → { group id: [positions of the folders to remove its duplicates from] }
+let PICKED = {};      // volume → { folder: bytes } chosen in Volume content, to move
+let DRAFT = [];       // moves being planned [{source, dest, folders}]: only in this page, kept across launches
+try { DRAFT = JSON.parse(localStorage.getItem("moveDraft") || "[]"); } catch {}
+let PREVIEW = { key: "", at: 0, v: null };   // what the draft would do
+let TRASH = { at: 0, v: null };              // connected volume → its Trash (/api/moves/trash)
+let MOVES_LOOKED = 0;
+const KEPT = {};      // last answers, shown while a new one loads (keptView)
 let SUPER_FILTER = "all";
 let ARRANGE = false, MOVING = null;
 const EXPANDED = new Set();
@@ -330,6 +337,35 @@ const ACTIONS = {
     if (!from.length) delete picks[b.group];
     render();
   },
+  pick: b => {
+    const l = PICKED[b.uuid] ||= {};
+    if (b.path in l) delete l[b.path];
+    else { for (const p of Object.keys(l)) if (!b.path || p.startsWith(b.path + "/")) delete l[p]; l[b.path] = +b.bytes; }
+    if (!Object.keys(l).length) delete PICKED[b.uuid];
+    render();
+  },
+  pickClear: b => { delete PICKED[b.uuid]; render(); },
+  pickMove: b => { DRAFT.push({ source: b.uuid, dest: "", folders: Object.keys(PICKED[b.uuid] || {}).sort() }); delete PICKED[b.uuid]; draftChanged(); location.hash = "#/content/move"; },
+  draftFolder: b => { const m = DRAFT[+b.index]; m.folders = m.folders.filter(f => f !== b.path); if (!m.folders.length) DRAFT.splice(+b.index, 1); draftChanged(); },
+  draftSplit: b => { const m = DRAFT[+b.index]; m.folders = m.folders.filter(f => f !== b.path); DRAFT.splice(+b.index + 1, 0, { source: m.source, dest: "", folders: [b.path] }); draftChanged(); },
+  draftDrop: b => { DRAFT.splice(+b.index, 1); draftChanged(); },
+  draftClear: () => { if (confirm("Clear the draft?\n\nNothing has been copied or deleted for it.")) { DRAFT = []; draftChanged(); } },
+  draftStart: async () => {
+    if (!await scansHold([...new Set((PREVIEW.v?.drives || []).map(d => d.uuid))])) return render();
+    if (!confirm(`Start ${DRAFT.length === 1 ? "this move" : `these ${DRAFT.length} moves`}?\n\nThe app records which files to move, and you then go step by step. Nothing is copied or deleted until you press Synchronize in FreeFileSync.`)) return;
+    act("Starting", async () => { await api("POST", "/api/moves", { moves: DRAFT, trash: trashBytes() }); DRAFT = []; draftChanged(); });
+  },
+  moveLook: () => act("Looking at the drives", async () => { MOVES_LOOKED = Date.now(); TRASH.at = 0; await api("POST", "/api/moves/look"); }),
+  moveJob: async b => {
+    BUSY = b.reveal ? "Writing the job" : "Looking at the files, then opening FreeFileSync"; render();
+    let r; try { r = await api("POST", `/api/moves/${b.id}/job`, { volume: b.volume, reveal: !!b.reveal }); ERR = ""; } catch (e) { ERR = e.message; }
+    BUSY = ""; render();
+    if (r?.left) alert(`${num(r.left)} file${r.left === 1 ? " was" : "s were"} left out of the job: not on the drives as expected. Press Look again to see where things are.`);
+  },
+  moveCheck: b => act("Starting the check", () => api("POST", `/api/moves/${b.id}/check`, { volume: b.volume })),
+  movePause: b => act("Pausing", () => api("POST", `/api/moves/${b.id}/pause`, { volume: b.volume })),
+  moveDrop: b => { if (confirm(`Leave ${num(b.n)} file${b.n === "1" ? "" : "s"} out of this move?\n\nThey stay where they are now, and are not deleted from the source.`)) act("Saving", () => api("POST", `/api/moves/${b.id}/drop`)); },
+  moveEnd: b => { if (confirm(b.done ? "Finish this move?\n\nIt leaves this page. Files stay as they are." : "Stop following this move?\n\nThe app forgets it. Files stay where they are now, so those already copied are on both backups.")) act("Saving", () => api("DELETE", `/api/moves/${b.id}`)); },
   dupClear: b => { delete DUP_PICKS[b.drive]; render(); },
   duplicatesJob: async b => {
     if (!await scansHold(CONTENT.filter(c => c.volume.disk_id === b.drive).map(c => c.volume.uuid))) return render();
@@ -431,6 +467,8 @@ document.addEventListener("drop", e => {
   queueMove(it.path, t.dataset.drop === "/" ? "" : t.dataset.drop, e.altKey);
 });
 
+// Where a move of the draft goes.
+document.addEventListener("change", e => { const i = e.target.dataset?.movedest; if (i != null && DRAFT[+i]) { DRAFT[+i].dest = e.target.value; draftChanged(); } });
 // The rules being edited: keep what is typed; a preview no longer applies.
 document.addEventListener("input", e => {
   const d = e.target.dataset; if (!d?.rule || !RULES_EDIT) return;
@@ -537,7 +575,7 @@ function renderPage() {
   if (h.startsWith("#/super")) { el.innerHTML = header("super") + superPage(h) + pendingBar(); return; }
   if (h.startsWith("#/copies")) { el.innerHTML = header("copies") + copiesPage(h); return; }
   if (h.startsWith("#/duplicates")) { el.innerHTML = header("duplicates") + duplicatesPage(h) + dupBar(h); return; }
-  if (tab === "content") { el.innerHTML = header(tab) + contentPage(h); return; }
+  if (tab === "content") { el.innerHTML = header(tab) + contentPage(h) + pickBar(h); return; }
   if (!D) { el.innerHTML = header(tab) + (ERR ? "" : `<p class="sub">Loading…</p>`); return; }
   const find = re => { const m = h.match(re); return m && D.disks.find(x => x.disk.id === decodeURIComponent(m[1])); };
   const disk = find(/^#\/disk\/(.+)$/), hd = find(/^#\/health\/([^/]+)$/), hist = find(/^#\/health\/([^/]+)\/(?:fsck|speed|surface)$/);
@@ -762,6 +800,7 @@ function jobProgress(job, v) {
     return { frac: st.bytes_total ? st.bytes_done / st.bytes_total : 0, left: rate ? (st.bytes_total - st.bytes_done) / rate : null, elapsed,
              how: `${num(st.files_done)} of ${num(st.files_total)} files · ${Math.round(rate / 1e6)} MB/s` };
   }
+  if (job.type === "movecheck") { const f = job.progress ?? 0; return { frac: f, left: f > 0.01 ? elapsed * (1 - f) / f : null, elapsed, how: job.detail }; }
   if (job.type === "speed") {
     const f = job.progress ?? 0;
     return { frac: f, left: f > 0.05 ? elapsed * (1 - f) / f : Math.max(5, 30 - elapsed), elapsed, how: f > 0.05 ? "" : "usually about 30 s" };
@@ -784,7 +823,7 @@ function jobProgress(job, v) {
 }
 
 function jobBlock(job, v, compact) {
-  const p = jobProgress(job, v), name = { scan: "Content scan", fsck: "Filesystem check", speed: "Speed test", surface: "Surface read", checksum: "Checksums" }[job.type] || job.type;
+  const p = jobProgress(job, v), name = { scan: "Content scan", fsck: "Filesystem check", speed: "Speed test", surface: "Surface read", checksum: "Checksums", movecheck: "Checking moved files" }[job.type] || job.type;
   const left = p.left == null ? "" : p.left < 1 && p.frac >= 0.97 ? "finishing…" : `${p.about ? "about " : ""}${dur(p.left)} left`;
   const line = [p.frac != null ? `${(p.frac * 100).toFixed(p.frac < 0.1 ? 1 : 0)} %` : null, left, `running for ${dur(p.elapsed)}`, p.how].filter(Boolean).join(" · ");
   const bar = `<div class="prog ${p.frac == null ? "ind" : ""}"><i style="width:${p.frac == null ? 30 : (p.frac * 100).toFixed(1)}%"></i></div>`;
@@ -959,6 +998,7 @@ function contentPage(h) {
   const parts = h.replace(/^#\//, "").split("/");
   if (parts[0] === "search") return searchPage(decodeURIComponent(parts.slice(1).join("/")));
   if (parts.length === 1) return contentList();
+  if (parts[1] === "move") return movePage();
   const uuid = parts[1], c = CONTENT.find(x => x.volume.uuid === uuid);
   if (!c) return `<p class="sub">Unknown volume.</p>`;
   if (parts[2] === "scans") return scanHistory(c);
@@ -996,7 +1036,9 @@ function contentList() {
   const oldRow = c => { const uuid = c.volume.uuid, s = c.last_scan;
     return `<tr><td>${s ? `<a href="#/content/${uuid}">${esc(volName(c))}</a>` : esc(volName(c))}<div class="sub">obsolete since ${day(c.volume.obsolete)}</div></td><td class="r num">${s ? num(s.files) + " files" : "never scanned"}</td>
       <td class="r"><div class="btns" style="justify-content:flex-end;margin:0">${btn("Not obsolete", { act: "obsolete", uuid })}${btn("Remove for good…", { act: "volumeRemove", uuid, label: volName(c) })}</div></td></tr>`; };
+  const going = D?.moving?.length || 0;
   return `${searchBox()}
+    <p class="sub"><a href="#/content/move">Move data between drives →</a> ${[going ? `${num(going)} under way` : "", DRAFT.length ? `${num(DRAFT.length)} in the draft` : ""].filter(Boolean).join(" · ") || "open a volume and tick the folders to move"}</p>
     <div class="tw">${CONTENT.length ? `<table><tr><th>Drive / volume</th><th class="r">Files</th><th class="r">Size</th><th>Types</th><th>Last scan</th><th></th></tr>${rows}</table>`
       : `<div class="empty">No volumes recorded yet: read a drive first.</div>`}</div>${legend()}
     ${old.length ? `<details data-k="obsolete" ${OPEN_LISTS.has("obsolete") ? "open" : ""} style="margin:12px 0"><summary>${num(old.length)} obsolete volume${old.length === 1 ? "" : "s"} hidden</summary>
@@ -1080,8 +1122,9 @@ function volumePage(c, path) {
         <div class="lbl" style="margin-top:12px">Types</div>${kbar(Object.fromEntries(Object.entries(s.by_kind).map(([k, t]) => [k, t.bytes])))}
         <div class="sub">${KINDS.filter(k => s.by_kind[k]).map(k => `${k} ${num(s.by_kind[k].files)} · ${bytes(s.by_kind[k].bytes)}`).join("<br>")}</div></div></div>` : "";
   const folder = v => {
-    const subs = v.subfolders.map(f => `<tr class="link" data-href="${folderHref(uuid, path ? path + "/" + f.name : f.name)}">
-      <td>📁 ${esc(f.name)}</td><td class="r num">${num(f.files)}</td><td class="r num">${bytes(f.bytes)}</td><td>${kbar(f.kinds)}</td><td class="sub">${mdate(f.newest)}</td></tr>`).join("");
+    const picked = PICKED[uuid] || {}, inside = p => Object.keys(picked).some(x => x !== p && (!x || p.startsWith(x + "/")));
+    const subs = v.subfolders.map(f => { const p = path ? path + "/" + f.name : f.name; return `<tr class="link" data-href="${folderHref(uuid, p)}">
+      <td>${c.volume.obsolete ? "" : `<input type="checkbox" style="width:auto;margin-right:8px" aria-label="Move ${esc(f.name)}" title="Choose this folder to move it to another drive" data-act="pick" data-uuid="${esc(uuid)}" data-path="${esc(p)}" data-bytes="${f.bytes}" ${inside(p) ? "checked disabled" : p in picked ? "checked" : ""}>`}📁 ${esc(f.name)}</td><td class="r num">${num(f.files)}</td><td class="r num">${bytes(f.bytes)}</td><td>${kbar(f.kinds)}</td><td class="sub">${mdate(f.newest)}</td></tr>`; }).join("");
     const files = v.files.map(f => `<tr><td><span style="color:var(--k-${f.kind})">●</span> ${esc(f.name)}</td><td></td><td class="r num">${bytes(f.size)}</td><td class="sub">${f.kind}</td><td class="sub">${mdate(f.mtime)}</td></tr>`).join("");
     return `<div class="tw"><table><tr><th>${num(v.folder.files)} files · ${bytes(v.folder.bytes)}</th><th class="r">Files</th><th class="r">Size</th><th>Types</th><th>Newest</th></tr>${subs}${files}</table>
       ${v.files_direct > v.files_shown ? `<div class="empty">Showing the first ${num(v.files_shown)} of ${num(v.files_direct)} files in this folder.</div>` : ""}</div>`;
@@ -1090,9 +1133,129 @@ function volumePage(c, path) {
     <div class="hd"><h2 style="margin:6px 0">${esc(volName(c))}</h2>
       <div class="btns">${job ? btn(job.measuring != null ? "Skip measuring" : "Stop scan", { act: "scanStop", uuid }) : c.mount ? btn("Rescan", { act: "scan", uuid }) : `<span class="sub">connect to rescan</span>`}</div></div>
     ${job ? `<div class="job">${jobBlock(job, null, true)}</div>` : ""}
-    ${!s ? `<div class="card empty">Not scanned yet.</div>` : `${top}<h2>Folders</h2><div class="crumbs">${crumbs}</div>${path ? "" : cachesCard(c)}${emptyCard(c, path)}${loadingOr(v, folder)}
+    ${!s ? `<div class="card empty">Not scanned yet.</div>` : `${top}<div class="hd"><h2>Folders</h2>${path || c.volume.obsolete || "" in (PICKED[uuid] || {}) ? "" : btn("Choose everything to move", { act: "pick", uuid, path: "", bytes: s.bytes })}</div><div class="crumbs">${crumbs}</div>${path ? "" : cachesCard(c)}${emptyCard(c, path)}${loadingOr(v, folder)}
       ${!path ? `<details style="margin-top:14px"><summary>Largest files</summary>${loadingOr(fetchView("largest:" + uuid, `/api/volumes/${uuid}/largest`), l =>
         `<div class="tw"><table>${l.map(f => `<tr><td>${esc(f.path)}</td><td class="r num">${bytes(f.size)}</td><td class="sub">${mdate(f.mtime)}</td></tr>`).join("")}</table></div>`)}</details>` : ""}`}`;
+}
+
+// ---------- moving data between drives ----------
+/// Like fetchView, but shows the last answer while the new one loads (this page is drawn again every 2 s during a check).
+function keptView(key, path) { const v = fetchView(key, path); if (v) KEPT[key] = v; return v || KEPT[key] || null; }
+function draftChanged() { try { localStorage.setItem("moveDraft", JSON.stringify(DRAFT)); } catch {} render(); }
+const trashBytes = () => Object.fromEntries(Object.entries(TRASH.v || {}).map(([u, t]) => [u, t.bytes]));
+/// The folders chosen on this volume, fixed at the bottom of the window.
+function pickBar(h) {
+  const uuid = h.split("/")[2], l = PICKED[uuid], n = Object.keys(l || {}).length;
+  if (!n) return "";
+  try { document.body.classList.add("haspending"); } catch {}
+  return `<div class="pendingbar"><div class="hd"><b>${"" in l ? "Everything" : `${num(n)} folder${n === 1 ? "" : "s"}`} on ${esc(labelOf(uuid))} · ${bytes(Object.values(l).reduce((a, b) => a + b, 0))}</b>
+    <div class="btns" style="margin:0">${btn("Move to another drive…", { act: "pickMove", uuid }, "primary")}${btn("Clear", { act: "pickClear", uuid })}</div></div></div>`;
+}
+/// The Trash of the connected drives, measured apart (it can take a while); again after a minute.
+function lookForTrash() {
+  if (Date.now() - TRASH.at < 60000) return;
+  TRASH.at = Infinity;
+  api("GET", "/api/moves/trash").catch(() => null).then(v => { TRASH = { at: Date.now(), v: v || TRASH.v || {} }; if (!window.pageEditing()) render(); });
+}
+function draftPreview() {
+  const key = JSON.stringify([DRAFT, trashBytes(), CONTENT.map(c => [c.volume.uuid, c.mount, c.last_scan?.scanned_at]), D?.moving]);
+  if (PREVIEW.key !== key || Date.now() - PREVIEW.at > 60000) {
+    PREVIEW = { key, at: Date.now(), v: PREVIEW.key === key ? PREVIEW.v : null };
+    api("POST", "/api/moves/preview", { moves: DRAFT, trash: trashBytes() }).catch(e => ({ error: e.message })).then(v => { if (PREVIEW.key === key) { PREVIEW.v = v; render(); } });
+  }
+  return PREVIEW.v;
+}
+const trashCell = u => { const t = TRASH.v?.[u];
+  if (!TRASH.v) return `<span class="sub">looking…</span>`;
+  if (!t) return `<span class="sub">connect to see</span>`;
+  const o = t.owners.filter(x => x.bytes || x.unreadable).map(x => `${x.mine ? "yours" : x.name}: ${x.unreadable ? (x.bytes ? "over " + bytes(x.bytes) : "unknown") : bytes(x.bytes)}`);
+  return `${t.unknown ? (t.bytes ? "over " + bytes(t.bytes) : "unknown") : bytes(t.bytes)}${o.length ? `<div class="sub">${esc(o.join(" · "))}</div>` : ""}`; };
+const folderName = p => p || "Everything on the volume";
+
+function movePage() {
+  if (!D) return `<p class="sub">Loading…</p>`;
+  lookForTrash();
+  // Once when the page is opened: jobs may have run since. "Look again" does it any time.
+  if (D.moving?.length && Date.now() - MOVES_LOOKED > 300000 && !BUSY) {
+    MOVES_LOOKED = Date.now();
+    api("POST", "/api/moves/look").then(r => { if (r.changed) load(); }).catch(() => {});
+  }
+  const V = keptView("moves", "/api/moves");
+  return `<p class="sub"><a href="#/content">← Volume content</a></p><h2 style="margin:6px 0">Move data between drives</h2>
+    <p class="sub">A move takes folders from a backup (its primary and its copies) to another backup, in the same folders. You decide what goes where and how full each drive gets.
+      FreeFileSync copies the files and later deletes the old ones; in between, the app checks the content of every new copy.</p>
+    ${loadingOr(V, v => `${v.active.map(moveCard).join("")}${draftCard(v)}`)}`;
+}
+
+function draftCard(V) {
+  if (!DRAFT.length) return `<h2>Draft</h2><div class="card empty">To plan a move, open a volume in <a href="#/content">Volume content</a> and tick the folders, or choose everything. You can plan several moves together and see their effect before anything happens.</div>`;
+  const P = draftPreview(), moves = P?.moves || [];
+  const state = m => {
+    if (!m) return `<span class="sub">working it out…</span>`;
+    const short = m.short.map(s => `${esc(s.label)}: needs ${bytes(s.need)}, ${bytes(s.free)} free`).join("; ");
+    return { choose: `<span class="sub">choose where it goes</span>`, fits: pill("ok", "fits now"), error: `<span class="badt">${esc(m.error)}</span>`,
+      after: `${pill("warn", `fits after move ${m.after.map(i => i + 1).join(", ")}`)} <span class="sub">${short}. First finish ${m.after.length === 1 ? "that move" : "those moves"} and empty the Trash there.</span>`,
+      trash: `${pill("warn", "fits only after emptying the Trash")} <span class="sub">${short}</span>`,
+      no: `${pill("bad", "does not fit")} <span class="sub">${short}</span>` }[m.state] || "";
+  };
+  const left = m => {
+    if (!m) return "";
+    const rows = [["library", "inside photo, video or Lightroom libraries: scans list only their originals, so the app cannot prove a whole library arrived"], ["name", "names FreeFileSync could confuse with other files"],
+      ["conflict", "a different file has the same place on the destination: never replaced"], ["twice", "already in another move"]].filter(([k]) => m.left[k].files);
+    return rows.map(([k, t]) => `<details><summary class="warnt">${num(m.left[k].files)} file${m.left[k].files === 1 ? " stays" : "s stay"} (${bytes(m.left[k].bytes)}): ${t}</summary><pre>${esc((m.left.examples[k] || []).join("\n"))}${m.left[k].files > 100 ? "\n…" : ""}</pre></details>`).join("");
+  };
+  const ready = P && !P.error && moves.length === DRAFT.length && moves.every(m => ["fits", "after", "trash"].includes(m.state));
+  const order = moves.filter(m => m.order != null).length > 1 ? moves.map((m, i) => [m.order, i + 1]).filter(([o]) => o != null).sort((a, b) => a[0] - b[0]).map(x => x[1]) : [];
+  return `<div class="hd"><h2>Draft</h2>${btn("Clear draft", { act: "draftClear" })}</div>
+    ${changesNote([...new Set(DRAFT.map(m => m.source).concat((P?.drives || []).map(d => d.uuid)))])}
+    ${DRAFT.map((m, i) => { const p = moves[i];
+      const own = u => V.destinations.find(d => d.volumes.includes(u));
+      return `<div class="card" style="margin-bottom:12px"><div class="hd"><span><b>${i + 1}. From ${esc(own(m.source)?.name || labelOf(m.source))}</b> <span class="sub">${p ? `${num(p.files)} files · ${bytes(p.bytes)}${p.already.files ? ` · ${bytes(p.already.bytes)} already there` : ""}` : ""}</span></span>${btn("Remove", { act: "draftDrop", index: i })}</div>
+      <table>${m.folders.map(f => `<tr><td>${esc(folderName(f))}</td><td class="r">${m.folders.length > 1 ? `${btn("Send elsewhere", { act: "draftSplit", index: i, path: f }, "mini")} ${btn("✕", { act: "draftFolder", index: i, path: f }, "mini")}` : ""}</td></tr>`).join("")}</table>
+      <div class="btns" style="align-items:center"><span>To</span><select data-movedest="${i}" style="width:auto" ${BUSY ? "disabled" : ""}><option value="" ${m.dest ? "" : "selected"}>choose a backup…</option>${V.destinations.filter(d => !d.volumes.includes(m.source)).map(d =>
+        `<option value="${esc(d.id)}" ${d.id === m.dest ? "selected" : ""} ${d.note ? "disabled" : ""}>${esc(d.name)}${d.note ? ` (${esc(d.note)})` : ""}</option>`).join("")}</select> <span>${P?.error ? "" : state(p)}</span></div>
+      ${left(p)}</div>`; }).join("")}
+    ${P?.error ? `<div class="msg">${esc(P.error)}</div>` : ""}
+    ${P?.drives?.length ? `<div class="tw"><table><tr><th>Drive</th><th class="r">Free now</th><th class="r">In the Trash</th><th class="r">Free once copied</th><th class="r">Free at the end</th></tr>${P.drives.map(d =>
+      `<tr><td><b>${esc(d.label)}</b>${d.live ? "" : `<div class="sub">not connected: ${d.estimated ? "worked out from its scan" : "as read"} on ${day(d.at)}</div>`}</td><td class="r num">${bytes(d.free)}</td><td class="r num">${trashCell(d.uuid)}</td>
+        <td class="r num ${d.copied < 0 ? "warnt" : ""}">${d.copied < 0 ? "−" + bytes(-d.copied) : bytes(d.copied)}</td><td class="r num ${d.emptied < 0 ? "badt" : ""}">${d.emptied < 0 ? "−" + bytes(-d.emptied) : bytes(d.emptied)}</td></tr>`).join("")}</table></div>
+      <p class="sub">Files in a Trash take space until you empty it, so “Free now” does not include them. “Free at the end”: after the old files are deleted and the Trash is emptied. Moves under way are counted.</p>` : ""}
+    ${order.length > 1 ? `<p class="sub">Order that works: ${order.map(n => `move ${n}`).join(", then ")}.</p>` : ""}
+    <div class="btns">${btn(DRAFT.length === 1 ? "Start this move…" : `Start these ${DRAFT.length} moves…`, { act: "draftStart" }, "primary").replace("<button", ready ? "<button" : "<button disabled")}</div>`;
+}
+
+function moveCard(a) {
+  const m = a.move, total = m.files, all = t => t.files >= total, id = m.id;
+  const name = D.backups?.[m.dest]?.name || a.to[0]?.label || "?", from = Object.values(D.backups || {}).find(b => b.primary === m.source || b.copies.includes(m.source))?.name || labelOf(m.source);
+  const job = u => D.jobs.find(j => j.type === "movecheck" && j.volume_uuid === u), src = a.from[0];
+  const safe = total > 0 && a.verified.files === total, copied = a.to.every(p => all(p.files)), gone = a.from.every(p => !p.files.files);
+  const count = t => `${num(t.files)} of ${num(total)} files`;
+  const off = (html, no) => no ? html.replace(/<button/g, "<button disabled") : html;
+  const open = (p, label, no) => `<div class="btns" style="justify-content:flex-end;margin:0">${off(btn(label, { act: "moveJob", id, volume: p.uuid, reveal: "" }) + btn("Show job file", { act: "moveJob", id, volume: p.uuid, reveal: "1" }), no)}</div>`;
+  const line = (p, text, right) => `<tr><td><b>${esc(p.label)}</b>${p.connected ? "" : ` <span class="sub">not connected</span>`}<div class="sub">${text}</div></td><td class="r">${right}</td></tr>`;
+  const check = p => { const j = job(p.uuid), n = p.checked.files;
+    return j ? `<tr><td colspan="2"><b>${esc(p.label)}</b> ${jobBlock(j, null, true)}<div class="btns">${btn("Pause", { act: "movePause", id, volume: p.uuid })}</div></td></tr>`
+      : line(p, `${count(p.checked)} read`, n >= total && safe ? pill("ok", "checked") : n >= total && !a.problem_count ? pill("ok", "read") : off(btn(n >= total ? "Check again" : n ? "Check the rest" : "Check", { act: "moveCheck", id, volume: p.uuid }), !p.connected || !p.files.files)); };
+  const step = (n, title, done, body) => `<h3 style="margin:14px 0 4px">${n}. ${title} ${done ? pill("ok", "done") : ""}</h3>${body}`;
+  return `<div class="card" style="margin-bottom:12px"><div class="hd"><span><b>${esc(from)} → ${esc(name)}</b> <span class="sub">${num(total)} files · ${bytes(m.bytes)} · started ${day(m.created)}</span></span>
+      <div class="btns" style="margin:0">${btn("Look again", { act: "moveLook" })}${btn(gone ? "Finish" : "Stop following…", { act: "moveEnd", id, done: gone ? "1" : "" }, gone ? "primary" : "")}</div></div>
+    <details><summary>${num(m.folders.length)} folder${m.folders.length === 1 ? "" : "s"}</summary><pre>${esc(m.folders.map(folderName).join("\n"))}</pre></details>
+    <p class="sub">After each Synchronize in FreeFileSync, press <b>Look again</b>.</p>
+    ${a.problem_count ? `<details ${a.problem_count < 20 ? "open" : ""}><summary class="badt">${num(a.problem_count)} file${a.problem_count === 1 ? "" : "s"} with a problem: nothing is deleted until ${a.problem_count === 1 ? "it is" : "they are"} solved or left out</summary>
+      <table>${a.problems.map(p => `<tr><td>${esc(p.path)}</td><td class="sub">${esc(p.why)}</td></tr>`).join("")}</table><div class="btns">${btn("Leave them out of the move…", { act: "moveDrop", id, n: a.problem_count })}</div></details>` : ""}
+    ${step(1, "Copy", copied, `<table>${a.to.map(p => line(p, `${count(p.files)} there`, all(p.files) ? pill("ok", "copied") : open(p, "Open in FreeFileSync", !p.connected || !src.connected))).join("")}</table>`)}
+    ${step(2, "Check the content", safe, `<p class="sub">Reads every file of the move (SHA-256) on the source and on each new copy: ${num(a.verified.files)} of ${num(total)} are the same everywhere. Drives can be checked one at a time or together.</p><table>${check(src)}${a.to.map(check).join("")}</table>`)}
+    ${step(3, "Delete the old files", safe && gone, safe ? `<p class="sub">They go to the Trash of each drive. All the new copies must be connected too: each file is looked at once more.</p>
+      <table>${a.from.map(p => line(p, p.files.files ? `${count(p.files)} still there` : "nothing left of this move", p.files.files ? open(p, "Open in FreeFileSync", !p.connected || a.to.some(t => !t.connected)) : pill("ok", "deleted"))).join("")}</table>`
+      : `<p class="sub">Not available until every file is checked on every new copy.</p>`)}
+    ${step(4, "Empty the Trash", false, `<p class="sub">The space is free only then. The Finder empties only your own account's Trash: empty the others from their accounts. Rescan the drives afterwards, and use Clean empty folders in Volume content for the folders left behind.</p>
+      <table>${a.from.map(p => `<tr><td>${esc(p.label)}</td><td class="r num">${trashCell(p.uuid)}</td></tr>`).join("")}</table>
+      <p class="sub">Lightroom and other catalogs still look for these files in the old place: point them to the new one (in PhotoCatalog, <b>Moved…</b>).</p>`)}</div>`;
+}
+/// On the Backups pages: a move under way makes a primary and its copy differ on purpose.
+function movingNote(uuids) {
+  const l = (D?.moving || []).filter(m => m.sources.concat(m.dests).some(u => uuids.includes(u)));
+  return l.length ? `<div class="card" style="margin:12px 0"><b>Files are being moved</b> <span class="sub">${esc([...new Set(l.flatMap(m => m.sources.concat(m.dests)).filter(u => uuids.includes(u)).map(labelOf))].join(", "))}: differences can be part of the move. Do not copy files back with the jobs here; <a href="#/content/move">follow the move</a> instead.</span></div>` : "";
 }
 
 function scanHistory(c) {
@@ -1146,7 +1309,8 @@ function backupsPage(h) {
   const B = fetchView("backups", "/api/backups");
   const parts = h.replace(/^#\//, "").split("/");
   if (parts.length >= 3) return loadingOr(B, b => compareView(b, decodeURIComponent(parts[1]), decodeURIComponent(parts[2])));
-  return changesNote(Object.values(D?.backups || {}).flatMap(b => [b.primary, ...b.copies])) + loadingOr(B, b => {
+  const every = Object.values(D?.backups || {}).flatMap(b => [b.primary, ...b.copies]);
+  return movingNote(every) + changesNote(every) + loadingOr(B, b => {
     const cards = b.backups.map(x => `<div class="card" style="margin-bottom:12px"><div class="hd">
         <form data-form="rename" data-id="${esc(x.backup.id)}" class="btns" style="margin:0;flex:1"><input type="text" name="name" value="${esc(x.backup.name)}" style="font-size:16px;font-weight:600;max-width:360px" aria-label="Backup name"><button ${BUSY ? "disabled" : ""}>Rename</button></form>
         ${btn("Remove", { act: "backupDel", id: x.backup.id, name: x.backup.name }, "danger")}</div>
@@ -1217,7 +1381,7 @@ function compareView(b, id, copy) {
   return `<p class="sub"><a href="#/backups">← Backups</a></p>
     <h2 style="margin:6px 0">${esc(x.backup.name)}</h2>
     <div class="sub">${esc(x.primary.label)} (scanned ${day(x.primary.scanned)}) → ${esc(c.volume.label)} (scanned ${day(c.volume.scanned)})</div>
-    ${changesNote([id, copy])}
+    ${movingNote([id, copy])}${changesNote([id, copy])}
     ${loadingOr(m, m => { const v = copyVerdict(m);
       if (m.content_differs) m.content_differs.files = m.content_differs.files || 0;
       const catsAll = [["content_differs", "Same name, size, date but different content", "bad"]];
@@ -1534,6 +1698,7 @@ function helpPage() {
       "<b>Health</b>: a verdict per drive (Healthy / Watch / At risk) and the checks you start: filesystem check, speed test, surface read.",
       "<b>Backups</b>: a primary volume and its copies, compared file by file.",
       "<b>Volume content</b>: scans list every file (inside libraries only the originals); folder browser, search, changes per scan. On a connected drive with empty folders, <b>Clean empty folders…</b> moves them to the Trash; <b>Remove caches…</b> does the same for what Final Cut and iMovie can make again.",
+      "<b>Move data between drives</b> (Volume content): tick folders, choose another backup, and see what each drive would have free, its Trash included. Then step by step: FreeFileSync copies, the app checks the new copies, FreeFileSync deletes the old files.",
       "<b>Changed since the scan?</b> When a drive is connected, the app checks if its files changed after the last scan, and says so wherever a scan is used.",
       "<b>Mac folders</b>: folders on a Mac that need backing up, and which of their files have no copy on a drive yet.",
       "<b>Copies</b>: files with one copy, two, or more than two; for more than two, FreeFileSync jobs to delete the extra copies (from a Mac, from a drive outside the backup, or from one of two backups).",
@@ -1566,7 +1731,7 @@ function helpPage() {
       ${code((info.data_folder || "") + "/data")}, a checkout of the ${code(info.branch || "backupmanager")} branch of ${link(repo && repo + "/tree/" + (info.branch || "backupmanager") + "/data", "your private data repository")}.
       The code and releases are in a separate, public repository.</p><table>
       ${[["disks.json", "every drive: hardware, label, purchase date, notes"], ["volumes.json", "every volume and the drive it is on"],
-         ["backups.json", "primary and copies of each backup"], ["folders.json", "Mac folders to back up"],
+         ["backups.json", "primary and copies of each backup"], ["folders.json", "Mac folders to back up"], ["moves.json, moves/", "moves between drives under way: their files, and what the check read"],
          ["readings/", "one line per Read of each drive: space, health counters, connection"], ["checks/", "filesystem checks, speed tests, surface reads"],
          ["scans/", "one line per content scan"], ["files/", "the file lists: path, size, date of every file (most of the size)"]]
          .map(([f, t]) => `<tr><td class="mono" style="font-size:12px">${f}</td><td>${t}</td></tr>`).join("")}</table>
@@ -1596,6 +1761,7 @@ function helpPage() {
       "<b>Empty folders</b> (Volume content): folders with nothing inside but other empty folders and leftover system files (.DS_Store, ._ files, .localized, Thumbs.db, desktop.ini, .picasa.ini). Any other hidden file counts as content. Hidden folders, libraries and packages are left alone. Open a folder to clean only what is inside it.",
       "<b>The Trash looks empty after cleaning?</b> The first time your account uses a drive's Trash, the Finder shows it only after the drive is ejected and connected again. Until then, emptying the Trash frees nothing there.",
       "<b>Video caches</b> (Volume content): the render and analysis files in Final Cut and iMovie libraries. They can go only when the event's originals are there; the others are listed with the reason. <b>Proxies and optimized media are never removed</b>: one can be the only copy left of a video. After a scan of the drive.",
+      "<b>Moves</b> (Volume content → Move data between drives): a move takes files from a primary and its copies to another primary and its copies. The draft changes nothing. Old files can be deleted only when every new copy has the same content (SHA-256) and is connected. Files inside libraries stay, and so do files whose place is taken by a different one. A destination is refused only when the files do not fit; files in a Trash count as used space until you empty it.",
       "<b>Mac folders → FreeFileSync</b>: a folder's page writes a job that copies its files with no copy to <span class=\"mono\">/Volumes/NEW DRIVE/&lt;folder&gt;</span>; choose the real drive in FreeFileSync.",
       "<b>FreeFileSync jobs</b> (below a backup's comparison): ready-made jobs to copy missing files, update changed ones, match moved ones, and either copy files only on the copy to the primary or remove them. The app only writes the job; FreeFileSync shows every action and starts when you press Synchronize.",
       "<b>Scans</b>: inside Photos, Aperture, Lightroom, Final Cut and iMovie libraries only the originals are listed, and the rest is counted after the scan is saved, so an incomplete library on a copy is reported (previews, renders and caches the apps make again do not count); hidden files are listed like any other. macOS system files (.DS_Store, ._ files, Spotlight, Trash) and FreeFileSync's own files are only counted."]))}`;

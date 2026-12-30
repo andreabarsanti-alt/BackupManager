@@ -37,6 +37,13 @@ import AppKit
 ///   POST   /api/finder                     {volume, path} show a file or folder in Finder
 ///   POST   /api/copies/job                 {list, reveal} write a FreeFileSync job deleting one target's files, open it
 ///   POST   /api/folders/<id>/job           {elsewhere, reveal} FreeFileSync job copying a Mac folder's missing files
+///   GET    /api/moves                      moves under way, and the backups that can take one (Moves.swift)
+///   GET    /api/moves/trash                the Trash of each connected volume, by account
+///   POST   /api/moves/preview              {moves: [{source, dest, folders}], trash} what a draft would do (records nothing)
+///   POST   /api/moves                      the same body: start them    POST /api/moves/look  look at their files on the connected drives
+///   POST   /api/moves/<id>/job             {volume, reveal} FreeFileSync job: copy to a destination, or delete from a source
+///   POST   /api/moves/<id>/check           {volume} SHA-256 of its files there    POST …/pause {volume}    POST …/drop  leave out files with a problem
+///   DELETE /api/moves/<id>                 forget a move (files stay where they are)
 ///   GET    /api/layout                     the Super drive's rules, moved folders and your own folders
 ///   POST   /api/layout                     {op: rules {rules} | move|merge {path,to} | rename {path,name} | mkdir|rmdir {path} | unmove {from} | clear}
 ///   POST   /api/layout/preview             {rules} → what these rules would change, nothing saved
@@ -129,6 +136,7 @@ final class API {
         var backups: [String: BackupRecord]
         var volumeLabels: [String: String]
         var notResponding: [String] = []  // volumes macOS does not answer about (diskutil timed out)
+        var moving: [MoveRecord] = []     // moves between drives under way
         var readOnly: String? = nil       // the data folder, when this account cannot write there
     }
 
@@ -154,14 +162,14 @@ final class API {
         }.sorted { $0.disk.label.localizedStandardCompare($1.disk.label) == .orderedAscending }
         jobsLock.lock(); var js = Array(jobs.values); let err = lastError; lastError = nil; jobsLock.unlock()
         // Volumes macOS keeps failing to answer about, except those the app is reading right now (clearly alive).
-        let reading = Set(js.filter { ["checksum", "surface", "scan", "speed", "fsck"].contains($0.type) }.map(\.diskId))
+        let reading = Set(js.filter { ["checksum", "surface", "scan", "speed", "fsck", "movecheck"].contains($0.type) }.map(\.diskId))
         let busyMounts = Set(connected.filter { $0.diskId.map(reading.contains) ?? false }.flatMap { $0.snapshot.volumes.map(\.mount) })
         let stuck = notRespondingTargets().filter { !busyMounts.contains($0) }
         for i in js.indices {
             if let st = js[i].surface, st.sizeBytes > 0 { js[i].progress = Double(st.bytesDone) / Double(st.sizeBytes) }
         }
         return DrivesView(disks: views, connected: connected, jobs: js, smartctl: Smart.tool != nil, now: isoNow(), lastError: err,
-                          backups: db.backups(), volumeLabels: Dictionary(uniqueKeysWithValues: vols.keys.map { ($0, volumeLabel($0)) }), notResponding: stuck, readOnly: dataWritable ? nil : db.root.path)
+                          backups: db.backups(), volumeLabels: Dictionary(uniqueKeysWithValues: vols.keys.map { ($0, volumeLabel($0)) }), notResponding: stuck, moving: db.moves(), readOnly: dataWritable ? nil : db.root.path)
     }
 
     // MARK: Read
@@ -191,7 +199,7 @@ final class API {
     // MARK: Checks
 
     private func setJob(_ id: String, _ j: JobView?) {
-        jobsLock.lock(); jobs[id] = j; let long = jobs.values.contains { ["checksum", "surface", "scan", "speed", "fsck"].contains($0.type) }; jobsLock.unlock()
+        jobsLock.lock(); jobs[id] = j; let long = jobs.values.contains { ["checksum", "surface", "scan", "speed", "fsck", "movecheck"].contains($0.type) }; jobsLock.unlock()
         Awake.hold(long)
         DispatchQueue.main.async { self.onChange?() }
     }
@@ -343,18 +351,43 @@ final class API {
     /// Pause running surface reads (app quitting); returns once they have saved, at most a few seconds.
     func stopAll() {
         jobsLock.lock()
-        let running = jobs.values.filter { $0.type == "surface" || $0.type == "checksum" }.map(\.diskId)
+        let running = jobs.values.filter { ["surface", "checksum", "movecheck"].contains($0.type) }.map(\.diskId)
         stopRequested.formUnion(running)
         jobsLock.unlock()
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
-            jobsLock.lock(); let busy = jobs.values.contains { $0.type == "surface" || $0.type == "checksum" }; jobsLock.unlock()
+            jobsLock.lock(); let busy = jobs.values.contains { ["surface", "checksum", "movecheck"].contains($0.type) }; jobsLock.unlock()
             if !busy { return }
             Thread.sleep(forTimeInterval: 0.1)
         }
     }
 
     var lastError: String?
+
+    // MARK: Checks of a move (Moves.swift)
+
+    let movesLock = NSLock()
+    var pathIndex: [String: (stamp: Date?, files: [String: FileEntry])] = [:]     // under movesLock
+    private var checkingMoves: [String: String] = [:]                            // disk id → move, under jobsLock
+
+    func beginMoveCheck(_ id: String, _ v: VolumeRecord) throws -> (root: String, device: String) {
+        let s = try connectedDevice(v.diskId)
+        guard let mv = s.volumes.first(where: { $0.uuid == v.uuid }) else { throw AppError("That volume is not mounted.") }
+        jobsLock.lock(); stopRequested.remove(v.diskId); checkingMoves[v.diskId] = id; jobsLock.unlock()
+        setJob(v.diskId, JobView(diskId: v.diskId, type: "movecheck", startedAt: isoNow(), detail: "Reading \(volumeLabel(v.uuid))…", volumeUuid: v.uuid, progress: 0))
+        return (mv.mount, mv.device)
+    }
+    func movesBusy(_ id: String) -> Bool { jobsLock.lock(); defer { jobsLock.unlock() }; return checkingMoves.values.contains(id) }
+    func moveCheckStopped(_ disk: String) -> Bool { jobsLock.lock(); defer { jobsLock.unlock() }; return stopRequested.contains(disk) }
+    func moveCheckProgress(_ disk: String, _ p: Double, _ detail: String) { updateJob(disk) { $0.progress = p; $0.detail = detail } }
+    func stopMoveCheck(_ volume: String) {
+        guard let d = db.volumes()[volume]?.diskId else { return }
+        jobsLock.lock(); if checkingMoves[d] != nil { stopRequested.insert(d) }; jobsLock.unlock()
+    }
+    func endMoveCheck(_ disk: String, _ problem: String?) {
+        jobsLock.lock(); stopRequested.remove(disk); checkingMoves[disk] = nil; if let problem { lastError = problem }; jobsLock.unlock()
+        setJob(disk, nil)
+    }
 
     // MARK: Checksums
 
@@ -957,9 +990,16 @@ final class API {
         let v = try syncJobs(primary, copy, fresh: true)
         if let b = v.blocked { throw AppError(b) }
         guard let job = v.jobs.first(where: { $0.kind == kind }), let from = v.from, let to = v.to else { throw AppError("That job is no longer needed.") }
+        return try openJob(job, left: from, right: to, name: "\(volumeLabel(primary)) to \(volumeLabel(copy)) - \(job.title)", reveal: reveal)
+    }
+
+    /// Write a job for two folders and open it, or show it in Finder.
+    @discardableResult
+    func openJob(_ job: SyncJob, left from: String, right to: String, name: String, reveal: Bool) throws -> String {
+        guard FileManager.default.fileExists(atPath: FreeFileSync.app) else { throw AppError("FreeFileSync is not in Applications.") }
         let dir = jobsDir.deletingLastPathComponent().appendingPathComponent("freefilesync")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let name = "\(volumeLabel(primary)) to \(volumeLabel(copy)) - \(job.title)".map { "/:".contains($0) ? "-" : $0 }
+        let name = name.map { "/:".contains($0) ? "-" : $0 }
         let url = dir.appendingPathComponent(String(name) + ".ffs_gui")
         try Data(FreeFileSync.xml(job, left: from, right: to).utf8).write(to: url, options: .atomic)
         DispatchQueue.main.async {
@@ -1166,6 +1206,8 @@ final class API {
             return try JSON.string(copiesView(body["copies"] as? String ?? "1"))
         case ("GET", 1, "changes", _):
             return try JSON.string(changeChecks(fresh: body["fresh"] as? Bool ?? false))
+        case (_, _, "moves", _):
+            return try handleMoves(method, r, body)
         case ("GET", 1, "duplicates", _):
             return try JSON.string(duplicatesView(body["drive"] as? String))
         case ("POST", 2, "duplicates", _) where r[1] == "job":

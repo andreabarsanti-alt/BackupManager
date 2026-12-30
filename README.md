@@ -24,6 +24,8 @@ How it works inside (data files, rules, decisions): [docs/DESIGN.md](docs/DESIGN
   originals; hidden files included, system files only counted), browse its folders, search all volumes, see what changed per scan.
   When a drive is connected, the app tells whether its files changed after its last scan (from the change log macOS keeps on
   the drive), and the other tabs ask for a rescan when they would use a scan that is out of date.
+  **Move data between drives**: tick folders and choose the backup they go to. A draft shows what each drive would have free, with its
+  Trash, before anything happens. Then FreeFileSync copies, the app checks the content of every new copy, and FreeFileSync deletes the old files.
 - **Mac folders**: folders on a Mac that need backing up. Each shows how many files have no copy on any drive yet, and
   which are on a drive only in a folder with a different name; a FreeFileSync job copies the missing ones to a drive you
   choose. Removing a folder from the list never touches the folder itself.

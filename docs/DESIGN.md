@@ -76,7 +76,8 @@ user then chooses:
 | `*.jsonl` (readings, scans, checks) | Every line from both sides, once, in time order |
 | `*.json` | Record by record, field by field: a change on one side is kept; of two dates the later; any other value both changed keeps this Mac's and is listed in the report |
 | `files/…tsv` | The list of the newer full scan; when both sides only updated files since the same scan (section 7), both sides' changes |
-| `checksums/…tsv` | Every path from both sides, the more recently checked row |
+| `checksums/…tsv`, `moves/<id>/<volume>.tsv` | Every path from both sides, the more recently checked row |
+| `moves/<id>/files.tsv` | The shorter list: the side that left files out |
 
 Any other conflicted file stops the merge with nothing changed.
 
@@ -124,6 +125,7 @@ what was observed when the user pressed Read. A **Mac folder** is stored like a 
 | `checksums/<volume UUID>.tsv` | SHA-256 of every file |
 | `backups.json` | Primary volumes and their copies |
 | `folders.json` | Mac folders to back up |
+| `moves.json`, `moves/<id>/` | Moves between drives under way: their files, and what the check read |
 | `layout.json` | How the Super drive sorts files |
 | `settings.json` | Optional: `show_first` (default `["PHOTOS"]`) |
 
@@ -207,6 +209,13 @@ the name (asked at first launch, prefilled with the computer name; menu **This M
 in `/Users/Shared/.machine-name` (one line, mode 664), shared by every app and account on the Mac and never synced. Renaming
 updates this Mac's folders. Folders whose `machine_id` is this Mac's hardware UUID take its name (this adopts folders recorded
 before names existed). A replacement Mac may take an old Mac's name and with it its folders.
+
+### moves.json: `{ "<id>": MoveRecord }`
+
+`id`, `source` (volume the folders were chosen on), `sources` (its backup's volumes, `source` first), `dest` (backup id), `dests` (its volumes),
+`folders` ("" = everything), `created`, `order`, `files`, `bytes`. `moves/<id>/files.tsv`: the files, fixed when the move starts, as in
+`files/`. `moves/<id>/<volume>.tsv`: what the check read there, as in `checksums/`; a file that could not be read has `error: why` for
+its SHA-256. All of it is removed when the move is finished or no longer followed (git history keeps it).
 
 ### layout.json
 
@@ -390,6 +399,31 @@ user chooses the folders to remove duplicates from, in any number of groups; at 
 copy in a folder not chosen (another file, not a hard link) must be on the drive with the scanned size and date, or the file is left out: after
 one job has run, a job for the other folder cannot remove the last copy. Two jobs opened together can: the page says to finish one first.
 
+### Moving data between drives
+
+`Moves.swift`, `#/content/move`. Folders ticked in Volume content go from one backup to another, in the same folders. **What goes where, and how
+full a drive gets, is the user's choice**: the app suggests and ranks nothing, and refuses only what does not fit.
+
+**Draft.** Kept in the page (`localStorage`), not in the data. For each drive: free now, in the Trash, free once copied, free at the end (old
+files deleted, Trash emptied).
+- Free space is what macOS reports, so a Trash counts as used. It is measured per account on connected drives; one that can't be read is
+  *unknown*, never zero. For a drive not connected, the last reading counts; if a later scan listed more than was used then, the scan does.
+- Volumes of one APFS container share their space. When that is not known (not connected), what is used counts for both, what is freed for one.
+- State of a move: *fits*; *fits after move N* (which must be finished, its Trash emptied); *only after emptying the Trash*; *does not fit*. Moves
+  under way keep their room, and the space they will free is not counted on.
+- The destination needs a copy on another physical drive, and a scan of every volume.
+- Left out: files in libraries (scans list only the originals), names the filter could confuse (`unambiguous`), files whose place is taken by a
+  different one, files already in another move. Hidden files go too: the user chose the folder.
+
+**Steps.** (1) *missing* job from the source to each new drive. (2) The app reads the files of the move (SHA-256) on the source and on each new
+copy, dropping what macOS holds of them in memory first. Copying a file again cancels what was read. A source file whose fingerprint differs from
+its checksum in Health is a problem, not a match. (3) *delete* job for each source drive: only when **every** file has the same content on the source and
+every new copy, and with all the new copies connected; each file is looked at once more, and must be on another device. (4) The user empties the Trash.
+Files with a problem block step 3 until solved or left out of the move. Progress comes from the file lists, which follow through `recheck`
+(section 7) when the page is opened and with **Look again**, so no rescan is needed.
+
+FreeFileSync has no "move" that deletes the source, hence the separate jobs. Lightroom catalogs keep the old paths (PhotoCatalog's Moved… changes them).
+
 ### FreeFileSync jobs
 
 `FreeFileSync.swift`. The app never copies or deletes files: it writes a `.ffs_gui` job (in
@@ -399,13 +433,13 @@ points, so they must be connected.
 
 | Job | From | What it does |
 |---|---|---|
-| *missing* | Backups | Left-only → copy, nothing else. Application libraries with missing files are included whole, since scans list only their originals |
+| *missing* | Backups, moves (each file by name) | Left-only → copy, nothing else. Application libraries with missing files are included whole, since scans list only their originals |
 | *update* | Backups | Left newer → replace, old version to the Trash |
 | *moved* | Backups | The primary's path is copied and the old path on the copy goes to the Trash. Special characters (`;`, `*`…) become `?` in the filter; such a name is included only if its pattern matches no other scanned file or folder on either drive (`unambiguous`) |
 | *keep* | Backups | Files only on the copy: right-only → copied to the primary, nothing else. A library is copied whole, and only if the primary has none there and none of its files are elsewhere on the primary |
 | *remove* | Backups | The alternative to *keep*: right-only → Trash of the copy. Each file is listed by name, never a folder; files inside libraries and names that cannot be filtered exactly are left out |
 | *folder* | Mac folders | Copies the files with no copy (optionally also those in a different folder) to `/Volumes/NEW DRIVE/<folder name>`, a placeholder: the user picks the drive in FreeFileSync. Only adds; a folder whose files are all missing is one filter item |
-| *delete* | Copies, Duplicates | Left = an empty folder (`Empty (keep empty)` beside the jobs, refused if not empty), right = the volume's mount or the Mac folder; right-only → delete to the Trash. Each file is listed by name, never a folder, so files added since the scan are not touched. Files inside libraries and names that cannot be filtered exactly are left out |
+| *delete* | Copies, Duplicates, moves | Left = an empty folder (`Empty (keep empty)` beside the jobs, refused if not empty), right = the volume's mount or the Mac folder; right-only → delete to the Trash. Each file is listed by name, never a folder, so files added since the scan are not touched. Files inside libraries and names that cannot be filtered exactly are left out |
 
 ## 7. Working with other apps
 
