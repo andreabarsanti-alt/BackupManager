@@ -289,6 +289,7 @@ when a folder was created, moved or renamed) and compares them with the file lis
 - Scans before 1.10.0 have no saved place: the last entry before the scan began is asked by date, if the log goes back that far.
 - The last answers are kept per account (`~/Library/Application Support/BackupManager/changes.json`), for drives not connected; an answer
   about an older scan is dropped. Mac folders are not checked. A reading never counts as a scan.
+- An answer is used again for a minute; after a FreeFileSync job was opened, the drives are looked at again whenever the app comes to the front.
 - Backups, Copies and Duplicates show the volumes that are not *unchanged*, and opening a job checks again and asks first.
 
 ### Empty folders
@@ -307,7 +308,10 @@ the same one. Checked again before the content of these folders goes to the Tras
 list these files, so the scan stays right, apart from the space used.
 
 **Trash** (`TrashFolder.swift`): the Finder does not see a Trash folder made after the drive was connected, the first time an account
-trashes something there; nothing short of reconnecting (or a delete by the Finder itself) helps. The app then says to reconnect the drive.
+trashes something there; nothing short of reconnecting (or a delete by the Finder itself) helps. For a FreeFileSync job that
+deletes, the folder's absence is noted when the job is written. The app then **asks** whether to reconnect the volume (once; a notice with a
+button stays after Cancel) and never does it unasked: `diskutil unmount` and `mount`, not forced. Not offered while FreeFileSync runs in any
+account (between two files it holds nothing open, so macOS would let the drive go mid-job) or during a scan or check of the drive.
 
 ### Verdict
 

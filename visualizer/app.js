@@ -3,6 +3,7 @@
 const BRIDGE = window.webkit?.messageHandlers?.api;
 async function api(method, path, body) {
   if (!BRIDGE) throw new Error("Open this page in the Backup Manager app.");
+  if (method === "POST" && /\/job(s\/[^/]+)?$/.test(path)) JOB_OPENED = true;
   return JSON.parse(await BRIDGE.postMessage({ method, path, body: body ? JSON.stringify(body) : null }));
 }
 
@@ -236,21 +237,31 @@ async function load() {
     if (n !== LOADS) return;
     if (!rulesChanged()) RULES_EDIT = null;   // not edited: show what is saved now
     if (syncs !== SYNCS) got[1] = GIT;
-    [D, GIT, CONTENT, FOLDERS] = got; ERR = D.last_error || ""; VIEW = {}; loadChanges();
+    [D, GIT, CONTENT, FOLDERS] = got; ERR = D.last_error || ""; VIEW = {}; loadChanges(changesDue());
   } catch (e) { if (n !== LOADS) return; ERR = e.message; }
   clearTimeout(POLL);
   if (D?.jobs?.length) POLL = setTimeout(load, 2000);   // follow running checks
   else if (D?.not_responding?.length) POLL = setTimeout(load, 30000);   // clear the notice once it no longer holds
   render();
+  if (D?.hidden_trash?.length) setTimeout(offerReconnect, 100);   // once the page is drawn
 }
 /// Asked for apart: it can take seconds, and the page does not wait for it.
 async function loadChanges(fresh = false) {
+  if (fresh) CHANGES_ASKED = Date.now();
   const got = await api("GET", "/api/changes", { fresh }).catch(() => null);
   if (!got || JSON.stringify(got) === JSON.stringify(CHANGES)) return;
   CHANGES = got;
   if (!["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) render();   // not while typing
 }
 window.onDrivesChanged = load;
+// Once a FreeFileSync job was opened, files can change at any moment: an answer kept from a minute ago is not good enough.
+let JOB_OPENED = false, CHANGES_ASKED = 0;
+function changesDue() {
+  if (!JOB_OPENED || Date.now() - CHANGES_ASKED < 10000) return false;
+  CHANGES_ASKED = Date.now(); return true;
+}
+/// The app is in front again, perhaps after a job in FreeFileSync.
+window.onComingBack = () => { if (D && (JOB_OPENED || D.hidden_trash?.length) && !window.pageEditing()) load(); };
 const rulesChanged = () => !!RULES_EDIT && JSON.stringify(RULES_EDIT) !== RULES_FROM;
 /// After an automatic sync that brought nothing in: only the status line can have changed.
 window.onSyncDone = async () => {
@@ -278,7 +289,16 @@ async function act(label, fn) {
 }
 
 /// The Finder does not see a Trash made after the drive was connected (TrashFolder.swift).
-const RECONNECT = " This is the first time you use the Trash of this drive: to see these items in it, and to empty it, eject the drive and connect it again.";
+const reconnectNow = h => act(`Reconnecting ${h.name}`, () => api("POST", `/api/volumes/${h.uuid}/reconnect`));
+/// Ask once per drive; after "Cancel" the notice with its button stays.
+const RECONNECT_ASKED = new Set();
+function offerReconnect() {
+  for (const u of [...RECONNECT_ASKED]) if (!(D.hidden_trash || []).some(h => h.uuid === u)) RECONNECT_ASKED.delete(u);
+  const h = (D.hidden_trash || []).find(h => !h.blocked && !RECONNECT_ASKED.has(h.uuid));
+  if (!h || !document.hasFocus() || window.pageEditing()) return;
+  RECONNECT_ASKED.add(h.uuid);
+  if (confirm(`Reconnect ${h.name}?\n\nThe files just deleted are in its Trash, but the Finder shows that Trash empty until the drive is connected again. The app can do it now, in a few seconds, without unplugging anything. No file is touched and the Trash is not emptied.`)) reconnectNow(h);
+}
 const ACTIONS = {
   read: b => act(b.device ? "Reading " + b.device : "Reading all", () => api("POST", "/api/read", b.device ? { device: b.device } : {})),
   sync: () => act("Syncing", () => api("POST", "/api/sync")),
@@ -301,6 +321,7 @@ const ACTIONS = {
     if (!confirm(`Remove ${b.label} for good?\n\nThe app forgets this obsolete volume: its file list, scans and checksums. No file on any drive is touched. The drive's own checks stay, so damage they found still keeps the drive at Watch.${n ? ` Only the note about ${num(n)} file${n > 1 ? "s" : ""} its last scan could not read goes too.` : ""} You cannot undo this in the app (the old data stays in the git history).`)) return;
     act("Removing", () => api("DELETE", `/api/volumes/${b.uuid}`));
   },
+  reconnect: b => reconnectNow({ uuid: b.uuid, name: b.name }),
   scan: b => act("Starting scan", () => api("POST", `/api/volumes/${b.uuid}/scan`)),
   cleanEmpty: b => {
     const l = emptyIn(b.uuid, b.path), junk = l.filter(f => f.junk).length;
@@ -310,7 +331,7 @@ const ACTIONS = {
       try { r = await api("POST", `/api/volumes/${b.uuid}/empty`, { paths: l.map(f => f.path) }); } finally { delete EMPTY[b.uuid]; }
       if (r.failed.length) throw new Error(`${num(r.moved)} moved to the Trash, ${num(r.failed.length)} could not be moved. ${r.failed.slice(0, 3).join(" · ")}`);
       const kept = r.kept ? ` ${num(r.kept)} left in place: no longer empty, or not there any more.` : "";
-      if (kept || r.hidden && r.moved) alert(`${num(r.moved)} moved to the Trash.${kept}${r.hidden ? RECONNECT : ""}`);
+      if (kept) alert(`${num(r.moved)} moved to the Trash.${kept}`);
     });
   },
   cleanCaches: b => {
@@ -320,7 +341,7 @@ const ACTIONS = {
       let r;
       try { r = await api("POST", `/api/volumes/${b.uuid}/caches`, { paths: l.map(c => c.path) }); } finally { delete CACHES[b.uuid]; }
       if (r.failed.length) throw new Error(`${bytes(r.bytes)} moved to the Trash, ${num(r.failed.length)} could not be moved. ${r.failed.slice(0, 3).join(" · ")}`);
-      alert(`${bytes(r.bytes)} moved to the Trash.${r.kept ? ` ${num(r.kept)} left in place: changed meanwhile.` : ""}${r.hidden ? RECONNECT : ""} Rescan the drive after emptying the Trash.`);
+      alert(`${bytes(r.bytes)} moved to the Trash.${r.kept ? ` ${num(r.kept)} left in place: changed meanwhile.` : ""} Rescan the drive after emptying the Trash.`);
     });
   },
   scanStop: b => act("Stopping", () => api("POST", `/api/volumes/${b.uuid}/stop`)),
@@ -546,6 +567,8 @@ function header(tab) {
     ${GIT?.update_app ? `<div class="msg">Update Backup Manager on this Mac: the data on GitHub is from a newer version. Nothing is sent or received until then.</div>` : ""}
     ${GIT?.paused ? `<div class="msg">This Mac and GitHub both changed the same data. Nothing was changed here. Automatic sync is paused: choose <b>Merge…</b> to combine both, or <b>Use GitHub's Data…</b>.</div>` : ""}
     ${D?.read_only ? `<div class="msg">This account cannot write to the data folder ${esc(D.read_only)}: nothing you do here will be saved. See <a href="#/help/accounts">Help: other accounts</a>.</div>` : ""}
+    ${(D?.hidden_trash || []).map(h => `<div class="card" style="margin-top:12px;background:var(--wab)"><b>The Finder shows the Trash of ${esc(h.name)} empty, but it is not.</b> The files just deleted are in it and still take space. They appear once the drive is connected again.
+      <button data-act="reconnect" data-uuid="${esc(h.uuid)}" data-name="${esc(h.name)}" ${h.blocked || BUSY ? "disabled" : ""}>Reconnect</button>${h.blocked ? ` <span class="sub">${esc(h.blocked)}</span>` : ""}</div>`).join("")}
     ${D?.not_responding?.length ? `<div class="msg">macOS is not answering about ${D.not_responding.map(m => esc(m.replace("/Volumes/", ""))).join(", ")}: the drive probably dropped off.
       Unplug it, wait 30 seconds and connect it again (directly, ideally with another cable); if macOS stays stuck, restart the Mac. The app keeps working meanwhile.</div>` : ""}${BUSY ? `<p class="sub">${esc(BUSY)}…</p>` : ""}`;
 }
@@ -1021,7 +1044,7 @@ function contentList() {
   const row = (c, role) => {
     const s = c.last_scan, job = scanJob(c.volume.uuid), uuid = c.volume.uuid;
     return `<tr ${s ? `class="link" data-href="#/content/${uuid}"` : ""}>
-      <td style="padding-left:20px"><b>${esc(volName(c))}</b>${role ? ` <span class="sub">${role}</span>` : ""}${c.mount ? ` ${pill("ok", "connected")}` : ""}${s && !job ? ` ${changePill(uuid)}${!c.mount && CHANGES[uuid] ? ` <span class="sub">when last connected, ${day(CHANGES[uuid].checked_at)}</span>` : ""}` : ""}</td>
+      <td style="padding-left:20px"><b>${esc(volName(c))}</b>${role ? ` <span class="sub">${role}</span>` : ""}${c.mount ? ` ${pill("ok", "connected")}` : ""}${s && !job ? ` ${changePill(uuid)}${CHANGES[uuid] ? ` <span class="sub">${c.mount ? `checked ${when(CHANGES[uuid].checked_at)}` : `when last connected, ${day(CHANGES[uuid].checked_at)}`}</span>` : ""}` : ""}</td>
       <td class="r num">${s ? num(s.files) : "–"}</td><td class="r num">${s ? bytes(s.bytes) : "–"}</td>
       <td>${s ? kbar(Object.fromEntries(Object.entries(s.by_kind).map(([k, t]) => [k, t.bytes]))) : ""}</td>
       <td class="sub">${s ? `${day(s.scanned_at)}${s.status !== "complete" ? " · " + esc(s.status) : ""}<br>${changeText(s)}` : "never scanned"}</td>

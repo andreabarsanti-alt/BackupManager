@@ -325,7 +325,10 @@ extension AppDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak s] in s?.request(.opening) }
     }
 
-    func applicationDidBecomeActive(_ note: Notification) { api?.autoSync?.request(.comingBack) }
+    func applicationDidBecomeActive(_ note: Notification) {
+        api?.autoSync?.request(.comingBack)
+        webView?.evaluateJavaScript("window.onComingBack && window.onComingBack(); 0")
+    }
     func applicationDidResignActive(_ note: Notification) { api?.autoSync?.request(.leaving) }
 
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {

@@ -191,6 +191,7 @@ extension API {
         }
         let name = name.map { "/:".contains($0) ? "-" : $0 }
         let url = dir.appendingPathComponent(String(name) + ".ffs_gui")
+        TrashFolder.expect(root)
         try Data(FreeFileSync.xml(job, left: empty.path, right: root).utf8).write(to: url, options: .atomic)
         DispatchQueue.main.async {
             if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }

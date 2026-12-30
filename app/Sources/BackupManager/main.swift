@@ -77,6 +77,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                 Hardware.invalidate(); self?.notifyPage()
             }
         }
+        ws.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleURL?.path == FreeFileSync.app else { return }
+            // Its two processes end one after the other.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.webView?.evaluateJavaScript("window.onComingBack && window.onComingBack(); 0") }
+        }
         Hardware.watch { [weak self] in DispatchQueue.main.async { self?.notifyPage() } }
 
         NSApp.activate(ignoringOtherApps: true)

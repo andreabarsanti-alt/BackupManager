@@ -126,6 +126,7 @@ final class API {
         var checksum: ChecksumState? = nil
         var measuring: Int? = nil        // a scan already saved, now measuring what it did not list: items so far
     }
+    struct HiddenTrash: Encodable { var uuid: String; var name: String; var blocked: String? }   // blocked: why not to reconnect now
     struct DrivesView: Encodable {
         var disks: [DiskView]
         var connected: [ConnectedView]
@@ -137,6 +138,7 @@ final class API {
         var volumeLabels: [String: String]
         var notResponding: [String] = []  // volumes macOS does not answer about (diskutil timed out)
         var moving: [MoveRecord] = []     // moves between drives under way
+        var hiddenTrash: [HiddenTrash] = []   // volumes whose Trash the Finder shows only after reconnecting them
         var readOnly: String? = nil       // the data folder, when this account cannot write there
     }
 
@@ -169,7 +171,35 @@ final class API {
             if let st = js[i].surface, st.sizeBytes > 0 { js[i].progress = Double(st.bytesDone) / Double(st.sizeBytes) }
         }
         return DrivesView(disks: views, connected: connected, jobs: js, smartctl: Smart.tool != nil, now: isoNow(), lastError: err,
-                          backups: db.backups(), volumeLabels: Dictionary(uniqueKeysWithValues: vols.keys.map { ($0, volumeLabel($0)) }), notResponding: stuck, moving: db.moves(), readOnly: dataWritable ? nil : db.root.path)
+                          backups: db.backups(), volumeLabels: Dictionary(uniqueKeysWithValues: vols.keys.map { ($0, volumeLabel($0)) }), notResponding: stuck, moving: db.moves(), hiddenTrash: hiddenTrash(snaps, vols), readOnly: dataWritable ? nil : db.root.path)
+    }
+
+    // MARK: Trash the Finder does not show
+
+    private func hiddenTrash(_ snaps: [DiskSnapshot], _ vols: [String: VolumeRecord]) -> [HiddenTrash] {
+        let l = snaps.flatMap(\.volumes).filter { TrashFolder.hidden($0.mount) }
+        guard !l.isEmpty else { return [] }
+        let syncing = TrashFolder.jobRunning()
+        return l.map { v in
+            HiddenTrash(uuid: v.uuid, name: vols[v.uuid] == nil ? v.name : volumeLabel(v.uuid),
+                        blocked: syncing ? "Close FreeFileSync first." : busy(v.uuid, vols) ? "A scan or check of this drive is running." : nil)
+        }
+    }
+
+    private func busy(_ uuid: String, _ vols: [String: VolumeRecord]) -> Bool {
+        jobsLock.lock(); defer { jobsLock.unlock() }
+        return jobs.values.contains { $0.volumeUuid == uuid || $0.diskId == vols[uuid]?.diskId }
+    }
+
+    /// Asked for by the user: reconnect a volume so that the Finder shows its Trash.
+    func reconnect(_ uuid: String) throws {
+        let snaps = Hardware.connected()
+        guard let v = snaps.flatMap(\.volumes).first(where: { $0.uuid == uuid }) else { throw AppError("Connect the drive first.") }
+        guard let h = hiddenTrash(snaps, db.volumes()).first(where: { $0.uuid == uuid }) else { return }   // already done
+        if let b = h.blocked { throw AppError(b) }
+        defer { Hardware.invalidate() }
+        try TrashFolder.reconnect(v.mount, uuid: uuid, name: h.name)
+        Hardware.waitForVolume(uuid, timeout: 10)
     }
 
     // MARK: Read
@@ -1001,6 +1031,7 @@ final class API {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let name = name.map { "/:".contains($0) ? "-" : $0 }
         let url = dir.appendingPathComponent(String(name) + ".ffs_gui")
+        if ["update", "moved", "remove"].contains(job.kind) { TrashFolder.expect(to) }
         try Data(FreeFileSync.xml(job, left: from, right: to).utf8).write(to: url, options: .atomic)
         DispatchQueue.main.async {
             if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
@@ -1170,6 +1201,8 @@ final class API {
         case ("POST", 3, "volumes", "empty"):
             guard let paths = body["paths"] as? [String] else { throw AppError("No folders.") }
             return try JSON.string(cleanEmptyFolders(r[1], paths))
+        case ("POST", 3, "volumes", "reconnect"):
+            try reconnect(r[1]); return ok
         case ("GET", 3, "volumes", "caches"):
             return try JSON.string(appCaches(r[1]))
         case ("POST", 3, "volumes", "caches"):
