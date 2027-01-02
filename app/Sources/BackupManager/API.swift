@@ -1318,6 +1318,8 @@ final class API {
             guard let s = body["url"] as? String, s.hasPrefix("https://github.com/"), let u = URL(string: s) else { throw AppError("Not a GitHub link.") }
             DispatchQueue.main.async { NSWorkspace.shared.open(u) }
             return ok
+        case (_, 2, "assistant", _):
+            return try Assistant.request(method, r[1], body)
         case ("GET", 1, "git", _):
             var s = git.status(); s.syncError = autoSync?.error
             return try JSON.string(s)

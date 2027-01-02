@@ -310,6 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     @objc func reload(_ sender: Any?) { loadPage() }
+    @objc func toggleAssistant(_ sender: Any?) { webView?.evaluateJavaScript("window.chat && window.chat.toggle(); 1") }
 
     @objc func showHelp(_ sender: NSMenuItem) {
         let topic = (sender.representedObject as? String) ?? ""
@@ -402,7 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             item("Paste", #selector(NSText.paste(_:)), "v"),
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
-        sub("View", [item("Reload", #selector(reload(_:)), "r")])
+        sub("View", [item("Show or Hide the Assistant", #selector(toggleAssistant(_:)), "a", mods: [.command, .shift]), item("Reload", #selector(reload(_:)), "r")])
         sub("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
             item("Close", #selector(NSWindow.performClose(_:)), "w"),

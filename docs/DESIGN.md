@@ -1,7 +1,7 @@
 # Backup Manager: Design
 
 How the app works inside and why. Using, installing and building it: [README](../README.md).
-Living document, last updated 28 December 2026.
+Living document, last updated 2 January 2027.
 
 1. [Purpose](#1-purpose)
 2. [Principles](#2-principles)
@@ -10,6 +10,7 @@ Living document, last updated 28 December 2026.
 5. [Health](#5-health): checks, checksums, verdict
 6. [Copies and backups](#6-copies-and-backups): what counts as a copy, Backups, Mac folders, Super drive, Copies, Duplicates, FreeFileSync jobs
 7. [Working with other apps](#7-working-with-other-apps)
+8. [Assistant](#8-assistant)
 
 ## 1. Purpose
 
@@ -23,7 +24,7 @@ how healthy it looks), of every file on it, and of whether each file has a copy 
 | **Database first, app as front end** | Everything recorded lives in `data/`. The app reads drives, writes the database and shows it. Outside it are only per-account settings, this Mac's name, resumable job state and FreeFileSync jobs. |
 | **The database is text, in git** | JSON, JSON Lines and TSV, sorted, so git stores and shows only what changed. Chosen over SQLite, which is a new binary blob at every commit. If fast queries are ever needed, a SQLite index can be built from `data/` locally (not in git). |
 | **The app never writes to a drive** | A Read uses diskutil and the hardware registry and opens no file. Scans list files without opening them. Only checksums and raw reads (speed, surface) read content. Copying and deleting are FreeFileSync jobs the user starts. |
-| **App collects, Claude analyses, the user acts** | The app is the reproducible collector, Claude is the analyst, real actions are the user's. Claude never touches the drives; it may read `data/`. |
+| **App collects, Claude analyses, the user acts** | The app is the reproducible collector, Claude is the analyst, real actions are the user's. Claude never touches the drives; it may read `data/`, and the Assistant (section 8) asks the user before each thing it does. |
 | **Read collects, checks and scans are started by the user** | Read records only what macOS already knows (plus SMART and the system log). A complete scan also reads its drive, so space matches the files listed; both go in one commit. |
 | **Space is information, not health** | Fullness is shown, but does not make a drive unhealthy. |
 | **Files, not photos** | Content is file names, sizes, modification dates and checksums. No EXIF or other content metadata. |
@@ -458,3 +459,18 @@ Answer: `added`, `removed`, `modified`, `same`, `outside` (in no scanned drive o
 The scan history gets a line with `status` `update` (the totals after the change); "scanned" dates count complete scans only.
 
 **`POST /api/folders/add {paths}`** adds Mac folders chosen in the other app.
+
+## 8. Assistant
+
+`Assistant.swift` and `visualizer/assistant.js` are the same in PhotoCatalog, BackupManager and AudioManager (but for the app's name in the first): change all three together. What the model can do here is in
+`assistant-tools.js`. The page has the conversation (in memory only) and the loop; the app only asks the service (`assistant/send`, `stop`, `settings`).
+
+- **Tools** are the page's own requests. One that changes something has `prepare` (checks, and counts by itself) and `ask`: it runs only after the click on **Do it**, since file names come from anywhere and may
+  try to steer the model. Keep it so for new ones.
+- None deletes, moves or sends to the Trash, and the only FreeFileSync jobs it can open are those that just copy (*missing*, *folder*).
+- **Claude Code** (`cli`, the default): `claude -p` for each step, without its own tools, settings or saved sessions, answering by a JSON schema (`say`, `calls`). It gets a clean environment, so that no key in it is used.
+  It must never cost extra: `Assistant.plan` refuses before each request unless Claude Code is signed in with a claude.ai plan, and `noteLimits` stops until the limit resets once extra usage is in use, or is allowed and 95 % of the
+  plan is used. Claude Code tells this only with an answer, so the one that crosses the limit can't be held back.
+- **A local model or another service** (`openai`): OpenAI's chat completions with tools. The key is in the Keychain, one per address, so it never goes to another service or back to the page. https only, but for this Mac; no redirects.
+- The history is only added to, and every tool call gets a result, also when stopped. Saving the settings starts a new conversation.
+- Test: `ASSISTANT_TEST='{"kind":"openai","base":"http://127.0.0.1:<port>/v1","model":"x"}'` (environment) uses a made-up service, without the settings and the Keychain.

@@ -41,6 +41,15 @@ How it works inside (data files, rules, decisions): [docs/DESIGN.md](docs/DESIGN
 
 FreeFileSync jobs do nothing until you review them and press Synchronize.
 
+## Assistant
+
+A column on the right, shown or hidden with **Assistant** (⇧⌘A), where you ask in your own words: "which files have only one copy, and where are they?". It searches the scans and opens pages; it can also
+change a drive's details, note symptoms, read and scan drives, and prepare FreeFileSync jobs that copy, each time after you click **Do it**. It can't delete, move or copy files.
+
+By default it is Claude through [Claude Code](https://claude.com/claude-code), signed in on this Mac with a claude.ai plan: no key and no extra cost, it counts towards the plan's
+limits. It stops if Claude Code is not signed in with a plan, and, as soon as Claude Code reports it, when going on would use paid extra usage. **Settings** in the column takes another Claude model, or instead a
+model on your Mac (such as [Ollama](https://ollama.com), at `http://localhost:11434/v1`) or any other service that takes OpenAI's chat completions; a key for it is kept in the Keychain. What you ask and the names, folders, sizes and dates found, and the details of your drives, are sent to whoever answers, never what is in the files.
+
 ## Install (each Mac, and each account)
 
 1. Download `BackupManager.zip` from the [latest release](https://github.com/andreabarsanti-alt/BackupManager/releases/latest),

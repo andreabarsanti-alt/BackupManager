@@ -16,7 +16,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/web"
 lipo -create "$ARM/BackupManager" "$X86/BackupManager" -output "$APP/Contents/MacOS/BackupManager"
 cp app/Info.plist "$APP/Contents/"
 cp app/AppIcon.icns "$APP/Contents/Resources/"     # regenerate with: swift scripts/make-icon.swift
-cp visualizer/index.html visualizer/app.js "$APP/Contents/Resources/web/"
+cp visualizer/index.html visualizer/app.js visualizer/assistant.js visualizer/assistant-tools.js "$APP/Contents/Resources/web/"
 
 # Ad-hoc signature: enough to run locally; other Macs need "Open Anyway" once (see README).
 codesign --force --deep -s - "$APP"
